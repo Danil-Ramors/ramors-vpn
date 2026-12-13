@@ -98,7 +98,7 @@ jobs:
           cd openconnect-*
 
           cp -f "$WINTUN_INC/wintun.h" .
-          for f in $(grep -rl "sec_api/" . || true); do
+          for f in $(grep -rl "#include <sec_api/" --include="*.c" --include="*.h" . || true); do
             sed -i \
               -e 's|#include <sec_api/stdlib_s.h>|#include <stdlib.h>|g' \
               -e 's|#include <sec_api/string_s.h>|#include <string.h>|g' \
@@ -119,8 +119,8 @@ jobs:
             CPPFLAGS="-I$WINTUN_INC -DMINGW_HAS_SECURE_API=1" \
             CFLAGS="-O2 -Wno-error -Wno-incompatible-pointer-types -Wno-implicit-function-declaration -Wno-int-conversion"
 
-          make -j"$(nproc)"
-          make install
+          make -j"$(nproc)" ACLOCAL=true AUTOCONF=true AUTOMAKE=true AUTOHEADER=true
+          make install ACLOCAL=true AUTOCONF=true AUTOMAKE=true AUTOHEADER=true
 
           OC_EXE=$(find "$OUT_DIR" -name "openconnect.exe" | head -n 1)
           cp -f "$OC_EXE" "$DEST/openconnect.exe"
