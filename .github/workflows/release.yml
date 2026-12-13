@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Р’РµСЂСЃРёСЏ СЂРµР»РёР·Р° (РЅР°РїСЂРёРјРµСЂ v1.0.0)"
+        description: "Р вЂ™Р ВµРЎР‚РЎРѓР С‘РЎРЏ РЎР‚Р ВµР В»Р С‘Р В·Р В° (Р Р…Р В°Р С—РЎР‚Р С‘Р СР ВµРЎР‚ v1.0.0)"
         required: true
         default: "v1.0.0"
 
@@ -80,7 +80,17 @@ jobs:
           mkdir -p "$BUILD_DIR"
           cd "$BUILD_DIR"
 
-          curl -fsSL "https://www.infradead.org/openconnect/download/openconnect-9.12.tar.gz" -o openconnect.tar.gz
+          for url in \
+            "https://deb.debian.org/debian/pool/main/o/openconnect/openconnect_9.12.orig.tar.gz" \
+            "https://www.infradead.org/openconnect/download/openconnect-9.12.tar.gz" \
+            "https://sources.immortalwrt.org/openconnect-9.12.tar.gz"; do
+            echo "Downloading OpenConnect from $url"
+            if curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 --connect-timeout 15 "$url" -o openconnect.tar.gz && tar -tzf openconnect.tar.gz >/dev/null 2>&1; then
+              break
+            fi
+            rm -f openconnect.tar.gz
+          done
+          test -s openconnect.tar.gz
           tar -xzf openconnect.tar.gz
           cd openconnect-9.12
 
@@ -172,7 +182,7 @@ jobs:
         with:
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.tag_name }}
           releaseName: "RAMORS VPN ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.tag_name }}"
-          releaseBody: "РЈСЃС‚Р°РЅРѕРІС‰РёРє RAMORS VPN РґР»СЏ Windows (64-bit). Р’РєР»СЋС‡Р°РµС‚ OpenConnect + Wintun, СЃРёСЃС‚РµРјРЅС‹Р№ С‚СЂРµР№ Рё Р°РІС‚РѕРѕР±РЅРѕРІР»РµРЅРёСЏ."
+          releaseBody: "Р Р€РЎРѓРЎвЂљР В°Р Р…Р С•Р Р†РЎвЂ°Р С‘Р С” RAMORS VPN Р Т‘Р В»РЎРЏ Windows (64-bit). Р вЂ™Р С”Р В»РЎР‹РЎвЂЎР В°Р ВµРЎвЂљ OpenConnect + Wintun, РЎРѓР С‘РЎРѓРЎвЂљР ВµР СР Р…РЎвЂ№Р в„– РЎвЂљРЎР‚Р ВµР в„– Р С‘ Р В°Р Р†РЎвЂљР С•Р С•Р В±Р Р…Р С•Р Р†Р В»Р ВµР Р…Р С‘РЎРЏ."
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true
