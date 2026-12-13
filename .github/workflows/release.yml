@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Р вЂ™Р ВµРЎР‚РЎРѓР С‘РЎРЏ РЎР‚Р ВµР В»Р С‘Р В·Р В° (Р Р…Р В°Р С—РЎР‚Р С‘Р СР ВµРЎР‚ v1.0.0)"
+        description: "Release version (e.g. v1.0.0)"
         required: true
         default: "v1.0.0"
 
@@ -80,10 +80,12 @@ jobs:
           mkdir -p "$BUILD_DIR"
           cd "$BUILD_DIR"
 
-          for url in \
-            "https://deb.debian.org/debian/pool/main/o/openconnect/openconnect_9.12.orig.tar.gz" \
-            "https://www.infradead.org/openconnect/download/openconnect-9.12.tar.gz" \
-            "https://sources.immortalwrt.org/openconnect-9.12.tar.gz"; do
+          URLS=(
+            "https://deb.debian.org/debian/pool/main/o/openconnect/openconnect_9.12.orig.tar.gz"
+            "https://www.infradead.org/openconnect/download/openconnect-9.12.tar.gz"
+            "https://sources.immortalwrt.org/openconnect-9.12.tar.gz"
+          )
+          for url in "${URLS[@]}"; do
             echo "Downloading OpenConnect from $url"
             if curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 --connect-timeout 15 "$url" -o openconnect.tar.gz && tar -tzf openconnect.tar.gz >/dev/null 2>&1; then
               break
@@ -91,11 +93,18 @@ jobs:
             rm -f openconnect.tar.gz
           done
           test -s openconnect.tar.gz
+
           tar -xzf openconnect.tar.gz
-          cd openconnect-9.12
+          cd openconnect-*
 
           cp -f "$WINTUN_INC/wintun.h" .
-          for f in $(grep -rl "sec_api/" . || true); do sed -i -e 's|#include <sec_api/stdlib_s.h>|#include <stdlib.h>|g' -e 's|#include <sec_api/string_s.h>|#include <string.h>|g' -e 's|#include <sec_api/stdio_s.h>|#include <stdio.h>|g' "$f"; done
+          for f in $(grep -rl "sec_api/" . || true); do
+            sed -i \
+              -e 's|#include <sec_api/stdlib_s.h>|#include <stdlib.h>|g' \
+              -e 's|#include <sec_api/string_s.h>|#include <string.h>|g' \
+              -e 's|#include <sec_api/stdio_s.h>|#include <stdio.h>|g' \
+              "$f"
+          done
 
           ./configure \
             --prefix="$OUT_DIR" \
@@ -132,7 +141,7 @@ jobs:
             cp -f /ucrt64/ssl/certs/ca-bundle.crt "$DEST/ca-bundle.crt"
           fi
 
-          curl -fsSL "https://gitlab.com/openconnect/vpnc-scripts/-/raw/master/vpnc-script-win.js" -o "$DEST/vpnc-script-win.js"
+          curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 "https://gitlab.com/openconnect/vpnc-scripts/-/raw/master/vpnc-script-win.js" -o "$DEST/vpnc-script-win.js"
 
       - name: Verify bundled OpenConnect standalone
         shell: pwsh
@@ -182,7 +191,7 @@ jobs:
         with:
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.tag_name }}
           releaseName: "RAMORS VPN ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.tag_name }}"
-          releaseBody: "Р Р€РЎРѓРЎвЂљР В°Р Р…Р С•Р Р†РЎвЂ°Р С‘Р С” RAMORS VPN Р Т‘Р В»РЎРЏ Windows (64-bit). Р вЂ™Р С”Р В»РЎР‹РЎвЂЎР В°Р ВµРЎвЂљ OpenConnect + Wintun, РЎРѓР С‘РЎРѓРЎвЂљР ВµР СР Р…РЎвЂ№Р в„– РЎвЂљРЎР‚Р ВµР в„– Р С‘ Р В°Р Р†РЎвЂљР С•Р С•Р В±Р Р…Р С•Р Р†Р В»Р ВµР Р…Р С‘РЎРЏ."
+          releaseBody: "RAMORS VPN installer for Windows (64-bit). Includes OpenConnect + Wintun, system tray and auto-updater."
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true
