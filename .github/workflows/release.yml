@@ -52,11 +52,26 @@ jobs:
             mingw-w64-ucrt-x86_64-lz4
             mingw-w64-ucrt-x86_64-ca-certificates
 
+      - name: Download official Wintun driver & headers (amd64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zipPath = "$env:RUNNER_TEMP\wintun.zip"
+          $extractDir = "$env:RUNNER_TEMP\wintun_extract"
+          New-Item -ItemType Directory -Force -Path "src-tauri\resources\openconnect" | Out-Null
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          Copy-Item "$extractDir\wintun\bin\amd64\wintun.dll" -Destination "src-tauri\resources\openconnect\wintun.dll" -Force
+          if (-not (Test-Path "$extractDir\wintun\include\wintun.h")) {
+            throw "Missing wintun.h in extracted Wintun archive"
+          }
+
       - name: Build & bundle OpenConnect 9.12 + DLLs + vpnc-script
         shell: msys2 {0}
         run: |
           set -euo pipefail
           DEST="$(pwd)/src-tauri/resources/openconnect"
+          WINTUN_INC="$(cygpath -u "$RUNNER_TEMP")/wintun_extract/wintun/include"
           mkdir -p "$DEST"
 
           BUILD_DIR="/tmp/oc-build"
@@ -69,6 +84,8 @@ jobs:
           tar -xzf openconnect.tar.gz
           cd openconnect-9.12
 
+          cp -f "$WINTUN_INC/wintun.h" .
+
           ./configure \
             --prefix="$OUT_DIR" \
             --disable-nls \
@@ -79,6 +96,7 @@ jobs:
             --without-libpcsclite \
             --without-java \
             --with-vpnc-script=vpnc-script-win.js \
+            CPPFLAGS="-I$WINTUN_INC" \
             CFLAGS="-O2 -Wno-error -Wno-incompatible-pointer-types -Wno-implicit-function-declaration -Wno-int-conversion"
 
           make -j"$(nproc)"
@@ -88,11 +106,13 @@ jobs:
           cp -f "$OC_EXE" "$DEST/openconnect.exe"
           cp -f "$OUT_DIR"/bin/*.dll "$DEST/" 2>/dev/null || true
 
-          for bin in "$DEST/openconnect.exe" "$DEST"/*.dll; do
-            [ -f "$bin" ] || continue
-            ldd "$bin" | awk '/=> \/ucrt64\/bin\// {print $3}'
-          done | sort -u | while read -r dll; do
-            cp -f "$dll" "$DEST/"
+          for pass in 1 2; do
+            for bin in "$DEST/openconnect.exe" "$DEST"/*.dll; do
+              [ -f "$bin" ] || continue
+              ldd "$bin" | awk '/=> \/ucrt64\/bin\// {print $3}'
+            done | sort -u | while read -r dll; do
+              cp -f "$dll" "$DEST/"
+            done
           done
 
           if [ -f /ucrt64/etc/ssl/certs/ca-bundle.crt ]; then
@@ -103,16 +123,10 @@ jobs:
 
           curl -fsSL "https://gitlab.com/openconnect/vpnc-scripts/-/raw/master/vpnc-script-win.js" -o "$DEST/vpnc-script-win.js"
 
-      - name: Download official Wintun driver (amd64) & verify OpenConnect
+      - name: Verify bundled OpenConnect standalone
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $zipPath = "$env:TEMP\wintun.zip"
-          $extractDir = "$env:TEMP\wintun_extract"
-          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $zipPath
-          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
-          Copy-Item "$extractDir\wintun\bin\amd64\wintun.dll" -Destination "src-tauri\resources\openconnect\wintun.dll" -Force
-
           Write-Host "=== Bundled OpenConnect files ==="
           Get-ChildItem "src-tauri\resources\openconnect" | Select-Object Name, Length
           foreach ($req in @("openconnect.exe", "wintun.dll", "vpnc-script-win.js")) {
