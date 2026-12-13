@@ -34,45 +34,76 @@ jobs:
         with:
           workspaces: "./src-tauri -> target"
 
-      - name: Setup MSYS2 & install OpenConnect
+      - name: Setup MSYS2 (UCRT64) & build tools
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-openconnect
-            mingw-w64-x86_64-ca-certificates
+            make
+            tar
+            gzip
+            curl
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gnutls
+            mingw-w64-ucrt-x86_64-libxml2
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-lz4
+            mingw-w64-ucrt-x86_64-ca-certificates
 
-      - name: Bundle OpenConnect, DLLs, CA bundle and vpnc-script
+      - name: Build & bundle OpenConnect 9.12 + DLLs + vpnc-script
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          DEST="src-tauri/resources/openconnect"
+          DEST="$(pwd)/src-tauri/resources/openconnect"
           mkdir -p "$DEST"
 
-          cp /mingw64/bin/openconnect.exe "$DEST/"
+          BUILD_DIR="/tmp/oc-build"
+          OUT_DIR="/tmp/oc-out"
+          rm -rf "$BUILD_DIR" "$OUT_DIR"
+          mkdir -p "$BUILD_DIR"
+          cd "$BUILD_DIR"
 
-          # Copy all MinGW runtime DLL dependencies of openconnect.exe
-          ldd /mingw64/bin/openconnect.exe | awk '/=> \/mingw64\/bin\// {print $3}' | sort -u | while read -r dll; do
-            cp "$dll" "$DEST/"
+          curl -fsSL "https://www.infradead.org/openconnect/download/openconnect-9.12.tar.gz" -o openconnect.tar.gz
+          tar -xzf openconnect.tar.gz
+          cd openconnect-9.12
+
+          ./configure \
+            --prefix="$OUT_DIR" \
+            --disable-nls \
+            --without-libproxy \
+            --without-stoken \
+            --without-libpskc \
+            --without-gssapi \
+            --without-libpcsclite \
+            --without-java \
+            --with-vpnc-script=vpnc-script-win.js \
+            CFLAGS="-O2 -Wno-error -Wno-incompatible-pointer-types -Wno-implicit-function-declaration -Wno-int-conversion"
+
+          make -j"$(nproc)"
+          make install
+
+          OC_EXE=$(find "$OUT_DIR" -name "openconnect.exe" | head -n 1)
+          cp -f "$OC_EXE" "$DEST/openconnect.exe"
+          cp -f "$OUT_DIR"/bin/*.dll "$DEST/" 2>/dev/null || true
+
+          for bin in "$DEST/openconnect.exe" "$DEST"/*.dll; do
+            [ -f "$bin" ] || continue
+            ldd "$bin" | awk '/=> \/ucrt64\/bin\// {print $3}'
+          done | sort -u | while read -r dll; do
+            cp -f "$dll" "$DEST/"
           done
 
-          # Copy CA certificates bundle for GnuTLS TLS verification
-          if [ -f /mingw64/etc/ssl/certs/ca-bundle.crt ]; then
-            cp /mingw64/etc/ssl/certs/ca-bundle.crt "$DEST/ca-bundle.crt"
-          elif [ -f /mingw64/ssl/certs/ca-bundle.crt ]; then
-            cp /mingw64/ssl/certs/ca-bundle.crt "$DEST/ca-bundle.crt"
+          if [ -f /ucrt64/etc/ssl/certs/ca-bundle.crt ]; then
+            cp -f /ucrt64/etc/ssl/certs/ca-bundle.crt "$DEST/ca-bundle.crt"
+          elif [ -f /ucrt64/ssl/certs/ca-bundle.crt ]; then
+            cp -f /ucrt64/ssl/certs/ca-bundle.crt "$DEST/ca-bundle.crt"
           fi
 
-          # Copy vpnc-script-win.js (or fetch official fallback)
-          SCRIPT_SRC=$(find /mingw64 -name "vpnc-script-win.js" 2>/dev/null | head -n 1 || true)
-          if [ -n "$SCRIPT_SRC" ] && [ -f "$SCRIPT_SRC" ]; then
-            cp "$SCRIPT_SRC" "$DEST/vpnc-script-win.js"
-          else
-            curl -fsSL "https://gitlab.com/openconnect/vpnc-scripts/-/raw/master/vpnc-script-win.js" -o "$DEST/vpnc-script-win.js"
-          fi
+          curl -fsSL "https://gitlab.com/openconnect/vpnc-scripts/-/raw/master/vpnc-script-win.js" -o "$DEST/vpnc-script-win.js"
 
-      - name: Download official Wintun driver (amd64)
+      - name: Download official Wintun driver (amd64) & verify OpenConnect
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -88,6 +119,12 @@ jobs:
             if (-not (Test-Path "src-tauri\resources\openconnect\$req")) {
               throw "Missing required file: $req"
             }
+          }
+
+          Write-Host "=== Standalone OpenConnect check ==="
+          & "src-tauri\resources\openconnect\openconnect.exe" --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "openconnect.exe failed standalone check with exit code $LASTEXITCODE"
           }
 
       - name: Sync version from tag
