@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Версия релиза (например v1.0.0)"
+        description: "Р’РµСЂСЃРёСЏ СЂРµР»РёР·Р° (РЅР°РїСЂРёРјРµСЂ v1.0.0)"
         required: true
         default: "v1.0.0"
 
@@ -85,6 +85,7 @@ jobs:
           cd openconnect-9.12
 
           cp -f "$WINTUN_INC/wintun.h" .
+          for f in $(grep -rl "sec_api/" . || true); do sed -i -e 's|#include <sec_api/stdlib_s.h>|#include <stdlib.h>|g' -e 's|#include <sec_api/string_s.h>|#include <string.h>|g' -e 's|#include <sec_api/stdio_s.h>|#include <stdio.h>|g' "$f"; done
 
           ./configure \
             --prefix="$OUT_DIR" \
@@ -96,7 +97,7 @@ jobs:
             --without-libpcsclite \
             --without-java \
             --with-vpnc-script=vpnc-script-win.js \
-            CPPFLAGS="-I$WINTUN_INC" \
+            CPPFLAGS="-I$WINTUN_INC -DMINGW_HAS_SECURE_API=1" \
             CFLAGS="-O2 -Wno-error -Wno-incompatible-pointer-types -Wno-implicit-function-declaration -Wno-int-conversion"
 
           make -j"$(nproc)"
@@ -171,7 +172,7 @@ jobs:
         with:
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.tag_name }}
           releaseName: "RAMORS VPN ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.tag_name }}"
-          releaseBody: "Установщик RAMORS VPN для Windows (64-bit). Включает OpenConnect + Wintun, системный трей и автообновления."
+          releaseBody: "РЈСЃС‚Р°РЅРѕРІС‰РёРє RAMORS VPN РґР»СЏ Windows (64-bit). Р’РєР»СЋС‡Р°РµС‚ OpenConnect + Wintun, СЃРёСЃС‚РµРјРЅС‹Р№ С‚СЂРµР№ Рё Р°РІС‚РѕРѕР±РЅРѕРІР»РµРЅРёСЏ."
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true
