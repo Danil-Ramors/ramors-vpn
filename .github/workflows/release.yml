@@ -1,0 +1,126 @@
+name: Build RAMORS VPN (Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Версия релиза (например v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Setup MSYS2 & install OpenConnect
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-openconnect
+            mingw-w64-x86_64-ca-certificates
+
+      - name: Bundle OpenConnect, DLLs, CA bundle and vpnc-script
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          DEST="src-tauri/resources/openconnect"
+          mkdir -p "$DEST"
+
+          cp /mingw64/bin/openconnect.exe "$DEST/"
+
+          # Copy all MinGW runtime DLL dependencies of openconnect.exe
+          ldd /mingw64/bin/openconnect.exe | awk '/=> \/mingw64\/bin\// {print $3}' | sort -u | while read -r dll; do
+            cp "$dll" "$DEST/"
+          done
+
+          # Copy CA certificates bundle for GnuTLS TLS verification
+          if [ -f /mingw64/etc/ssl/certs/ca-bundle.crt ]; then
+            cp /mingw64/etc/ssl/certs/ca-bundle.crt "$DEST/ca-bundle.crt"
+          elif [ -f /mingw64/ssl/certs/ca-bundle.crt ]; then
+            cp /mingw64/ssl/certs/ca-bundle.crt "$DEST/ca-bundle.crt"
+          fi
+
+          # Copy vpnc-script-win.js (or fetch official fallback)
+          SCRIPT_SRC=$(find /mingw64 -name "vpnc-script-win.js" 2>/dev/null | head -n 1 || true)
+          if [ -n "$SCRIPT_SRC" ] && [ -f "$SCRIPT_SRC" ]; then
+            cp "$SCRIPT_SRC" "$DEST/vpnc-script-win.js"
+          else
+            curl -fsSL "https://gitlab.com/openconnect/vpnc-scripts/-/raw/master/vpnc-script-win.js" -o "$DEST/vpnc-script-win.js"
+          fi
+
+      - name: Download official Wintun driver (amd64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zipPath = "$env:TEMP\wintun.zip"
+          $extractDir = "$env:TEMP\wintun_extract"
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          Copy-Item "$extractDir\wintun\bin\amd64\wintun.dll" -Destination "src-tauri\resources\openconnect\wintun.dll" -Force
+
+          Write-Host "=== Bundled OpenConnect files ==="
+          Get-ChildItem "src-tauri\resources\openconnect" | Select-Object Name, Length
+          foreach ($req in @("openconnect.exe", "wintun.dll", "vpnc-script-win.js")) {
+            if (-not (Test-Path "src-tauri\resources\openconnect\$req")) {
+              throw "Missing required file: $req"
+            }
+          }
+
+      - name: Sync version from tag
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ github.event.inputs.tag_name }}" }
+          $ver = $tag -replace '^v', ''
+          if ($ver -match '^\d+\.\d+\.\d+$') {
+            Write-Host "Setting app version to $ver"
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $confPath = (Resolve-Path "src-tauri/tauri.conf.json").Path
+            $conf = Get-Content $confPath -Raw | ConvertFrom-Json
+            $conf.version = $ver
+            [System.IO.File]::WriteAllText($confPath, ($conf | ConvertTo-Json -Depth 10), $utf8NoBom)
+
+            $cargoPath = (Resolve-Path "src-tauri/Cargo.toml").Path
+            $cargoText = (Get-Content $cargoPath -Raw) -replace '(?m)^version = ".*"', "version = `"$ver`""
+            [System.IO.File]::WriteAllText($cargoPath, $cargoText, $utf8NoBom)
+          }
+
+      - name: Install Tauri CLI
+        run: npm install
+
+      - name: Build & Publish Tauri Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        with:
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.tag_name }}
+          releaseName: "RAMORS VPN ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.tag_name }}"
+          releaseBody: "Установщик RAMORS VPN для Windows (64-bit). Включает OpenConnect + Wintun, системный трей и автообновления."
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true

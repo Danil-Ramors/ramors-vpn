@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RAMORS VPN</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Custom Titlebar -->
+    <header class="titlebar" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region>
+        <div class="brand-dot" id="brand-dot"></div>
+        <span class="brand-name" data-tauri-drag-region>RAMORS <span class="brand-accent">VPN</span></span>
+      </div>
+      <div class="titlebar-actions">
+        <button class="icon-btn" id="btn-theme" title="Сменить тему" aria-label="Сменить тему">
+          <svg id="icon-sun" class="hidden" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg id="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-settings" title="Настройки" aria-label="Настройки">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-minimize" title="Свернуть" aria-label="Свернуть">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        </button>
+        <button class="icon-btn close-btn" id="btn-close" title="Свернуть в трей" aria-label="Свернуть в трей">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main View -->
+    <main class="main-content" id="view-main">
+      <div id="banner-update" class="banner banner-update hidden">
+        <span id="update-text">Доступно обновление</span>
+        <button id="btn-install-update" class="btn-chip">Обновить</button>
+      </div>
+      <div id="banner-notice" class="banner banner-notice hidden"></div>
+
+      <section class="hero-card">
+        <div class="power-wrap">
+          <button id="btn-power" class="power-btn disconnected" type="button" title="Подключить / Отключить VPN">
+            <span class="power-ring"></span>
+            <svg viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2v10"/>
+              <path d="M18.4 6.6a9 9 0 1 1-12.77.04"/>
+            </svg>
+          </button>
+        </div>
+
+        <div class="status-info">
+          <div id="status-title" class="status-title">Отключено</div>
+          <div id="status-sub" class="status-sub">ramors-vpn.duckdns.org:8443</div>
+        </div>
+
+        <div class="metrics-row" id="metrics-row">
+          <div class="metric">
+            <span class="metric-label">VPN IP</span>
+            <span class="metric-value" id="metric-ip">—</span>
+          </div>
+          <div class="metric-sep"></div>
+          <div class="metric">
+            <span class="metric-label">Сессия</span>
+            <span class="metric-value" id="metric-timer">00:00:00</span>
+          </div>
+        </div>
+      </section>
+
+      <div id="error-box" class="error-box hidden"></div>
+
+      <form id="vpn-form" class="card form-card" autocomplete="off">
+        <div class="segmented" id="group-tabs" role="tablist">
+          <button type="button" class="seg-btn active" data-group="team">Team</button>
+          <button type="button" class="seg-btn" data-group="admins">Admins</button>
+        </div>
+
+        <div class="field">
+          <label for="input-user">Логин</label>
+          <input id="input-user" type="text" placeholder="Ваш логин" spellcheck="false" />
+        </div>
+
+        <div class="field">
+          <label for="input-pass">Пароль</label>
+          <div class="input-wrap">
+            <input id="input-pass" type="password" placeholder="••••••••" />
+            <button type="button" id="btn-toggle-pass" class="eye-btn" title="Показать пароль">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="field hidden" id="field-otp">
+          <label for="input-otp">Код 2FA <span class="muted">(если включён)</span></label>
+          <input id="input-otp" type="text" inputmode="numeric" maxlength="6" placeholder="6 цифр из приложения" />
+        </div>
+
+        <label class="checkbox-row">
+          <input id="chk-remember" type="checkbox" checked />
+          <span>Сохранить пароль в Windows</span>
+        </label>
+      </form>
+
+      <div class="bottom-actions">
+        <button id="btn-open-desk" class="btn-secondary" type="button">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18"/><path d="M14 9h4m-4 4h4"/></svg>
+          <span>Открыть RAMORS DESK</span>
+        </button>
+        <div class="footer-meta">
+          <span id="meta-config-status">Конфиг: синхронизация...</span>
+          <span id="meta-version">v1.0.0</span>
+        </div>
+      </div>
+    </main>
+
+    <!-- Settings Overlay -->
+    <section class="settings-panel hidden" id="view-settings">
+      <div class="panel-header">
+        <button class="icon-btn" id="btn-back" title="Назад">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <h2>Настройки</h2>
+      </div>
+
+      <div class="settings-scroll">
+        <div class="card">
+          <div class="card-title-row">
+            <span class="card-title">Удалённый конфиг (GitHub)</span>
+            <button id="btn-refresh-config" class="btn-chip" type="button">Обновить</button>
+          </div>
+          <div class="kv-row"><span>Сервер:</span><code id="remote-server-val">—</code></div>
+          <div class="kv-row"><span>Доска:</span><code id="remote-desk-val">—</code></div>
+        </div>
+
+        <div class="card">
+          <label class="switch-row">
+            <span>Задать сервер вручную</span>
+            <input id="chk-custom-server" type="checkbox" />
+          </label>
+
+          <div id="custom-server-fields" class="custom-fields hidden">
+            <div class="field">
+              <label for="input-custom-server">Адрес сервера (host:port)</label>
+              <input id="input-custom-server" type="text" placeholder="ramors-vpn.duckdns.org:8443" />
+            </div>
+            <div class="field">
+              <label for="input-custom-desk">URL доски RAMORS DESK</label>
+              <input id="input-custom-desk" type="text" placeholder="http://desk.ramors.ru" />
+            </div>
+            <div class="field">
+              <label for="input-custom-pin">Pin сертификата <span class="muted">(необязательно)</span></label>
+              <input id="input-custom-pin" type="text" placeholder="pin-sha256:..." />
+            </div>
+          </div>
+
+          <label class="switch-row" style="margin-top: 10px;">
+            <span>Автоподключение при запуске</span>
+            <input id="chk-autoconnect" type="checkbox" />
+          </label>
+
+          <button id="btn-save-settings" class="btn-primary" type="button" style="margin-top: 12px;">Сохранить настройки</button>
+        </div>
+
+        <div class="card">
+          <div class="card-title-row">
+            <span class="card-title">Обновления</span>
+            <button id="btn-check-update" class="btn-chip" type="button">Проверить</button>
+          </div>
+          <div id="settings-update-status" class="muted-small">Установлена версия v1.0.0</div>
+        </div>
+
+        <div class="card">
+          <div class="card-title-row">
+            <span class="card-title">Журнал OpenConnect</span>
+            <div class="row-gap">
+              <button id="btn-copy-logs" class="btn-chip" type="button">Копировать</button>
+              <button id="btn-clear-logs" class="btn-chip" type="button">Очистить</button>
+            </div>
+          </div>
+          <pre id="logs-box" class="logs-box">Журнал пуст.</pre>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

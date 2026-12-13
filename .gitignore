@@ -1,0 +1,16 @@
+# Rust / Tauri
+/src-tauri/target/
+/src-tauri/resources/openconnect/*.exe
+/src-tauri/resources/openconnect/*.dll
+/src-tauri/resources/openconnect/*.js
+/src-tauri/resources/openconnect/*.crt
+
+# Node
+node_modules/
+package-lock.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+*.key
+*.key.pub
