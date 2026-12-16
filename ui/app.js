@@ -1,38 +1,85 @@
-const { invoke } = window.__TAURI__.core;
-const { listen } = window.__TAURI__.event;
-const { getCurrentWindow } = window.__TAURI__.window;
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => Array.from(document.querySelectorAll(s));
 
-const appWindow = getCurrentWindow();
+const tauriCore = window.__TAURI__?.core;
+const tauriEvent = window.__TAURI__?.event;
+const tauriWindow = window.__TAURI__?.window;
 
-const state = {
-  settings: null,
-  vpnStatus: { state: "disconnected", ip: null, server: null, group: null, connected_at: null, error: null },
-  selectedGroup: "team",
-  effectiveServer: "ramors-vpn.duckdns.org:8443",
-  effectiveDeskUrl: "http://desk.ramors.ru",
-  appVersion: "1.0.0",
-  timerHandle: null,
-  logs: [],
+const invoke = (cmd, args = {}) => {
+  if (!tauriCore) return Promise.reject(new Error("Tauri API недоступен"));
+  return tauriCore.invoke(cmd, args);
 };
 
-const $ = (sel) => document.querySelector(sel);
+const appState = {
+  version: "1.1.0",
+  config: {
+    server: "ramors-vpn.duckdns.org:8443",
+    desk_url: "http://desk.ramors.ru",
+    admin_panel_url: "https://vpn.ramors.ru",
+    dns_server: "192.168.31.55",
+    dns_domains: ["ramors.ru"],
+    notice: "",
+  },
+  configSource: "Встроенный",
+  prefs: {
+    theme: "dark",
+    last_group: "team",
+    last_user_team: "",
+    last_user_admins: "",
+    remember_password: true,
+    minimize_to_tray: true,
+    custom_server: "",
+    custom_dns: "",
+  },
+  status: {
+    state: "disconnected",
+    vpn_ip: "",
+    server: "",
+    group: "team",
+    username: "",
+    tunnel: "OpenConnect · Wintun",
+    dns_server: "192.168.31.55",
+    dns_applied: false,
+    connected_at: null,
+    last_error: "",
+  },
+  timerHandle: null,
+};
 
-function setTheme(theme) {
-  const mode = theme === "light" ? "light" : "dark";
-  document.documentElement.setAttribute("data-theme", mode);
-  $("#icon-sun").classList.toggle("hidden", mode === "light");
-  $("#icon-moon").classList.toggle("hidden", mode === "dark");
+function esc(v) {
+  return String(v ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }
 
-function showError(msg) {
-  const box = $("#error-box");
-  if (!msg) {
-    box.classList.add("hidden");
-    box.textContent = "";
-  } else {
-    box.textContent = msg;
-    box.classList.remove("hidden");
-  }
+function showToast(msg, isErr = false) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.style.borderColor = isErr ? "rgba(220,90,90,0.5)" : "rgba(198,188,176,0.45)";
+  t.classList.remove("hidden");
+  clearTimeout(showToast._tm);
+  showToast._tm = setTimeout(() => t.classList.add("hidden"), 2800);
+}
+
+function activeServer() {
+  return (appState.prefs.custom_server || "").trim() || appState.config.server;
+}
+
+function activeDns() {
+  return (appState.prefs.custom_dns || "").trim() || appState.config.dns_server || "192.168.31.55";
+}
+
+function applyTheme(theme) {
+  const t = theme === "light" ? "light" : "dark";
+  appState.prefs.theme = t;
+  document.documentElement.setAttribute("data-theme", t);
+  $$("#theme-seg .g-btn").forEach((b) => b.classList.toggle("active", b.dataset.themeVal === t));
+}
+
+function switchTab(tabId) {
+  $$("#sb-nav .nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabId));
+  $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabId}`));
 }
 
 function formatDuration(sec) {
@@ -43,353 +90,362 @@ function formatDuration(sec) {
   return `${h}:${m}:${r}`;
 }
 
-function updateTimer() {
-  const st = state.vpnStatus;
-  if (st.state === "connected" && st.connected_at) {
-    const nowSec = Math.floor(Date.now() / 1000);
-    $("#metric-timer").textContent = formatDuration(nowSec - st.connected_at);
-  } else {
-    $("#metric-timer").textContent = "00:00:00";
-  }
-}
-
-function applyVpnStatus(st) {
-  state.vpnStatus = st;
-  const powerBtn = $("#btn-power");
-  const title = $("#status-title");
-  const dot = $("#brand-dot");
-  const deskBtn = $("#btn-open-desk");
-
-  powerBtn.className = `power-btn ${st.state}`;
-  title.className = `status-title ${st.state}`;
-  dot.className = `brand-dot ${st.state}`;
-  deskBtn.classList.toggle("ready", st.state === "connected");
-
-  if (st.state === "connected") {
-    title.textContent = "Подключено";
-    showError("");
-  } else if (st.state === "connecting") {
-    title.textContent = "Подключение...";
-    showError("");
-  } else if (st.state === "error") {
-    title.textContent = "Ошибка";
-    showError(st.error || "Ошибка подключения.");
-  } else {
-    title.textContent = "Отключено";
-    showError("");
-  }
-
-  $("#status-sub").textContent = st.server || state.effectiveServer;
-  $("#metric-ip").textContent = st.ip || "—";
-
-  const inputsDisabled = st.state === "connecting" || st.state === "connected";
-  $("#input-user").disabled = inputsDisabled;
-  $("#input-pass").disabled = inputsDisabled;
-  $("#input-otp").disabled = inputsDisabled;
-  document.querySelectorAll("#group-tabs .seg-btn").forEach((b) => {
-    b.disabled = inputsDisabled;
-  });
-
-  if (state.timerHandle) {
-    clearInterval(state.timerHandle);
-    state.timerHandle = null;
-  }
-  updateTimer();
-  if (st.state === "connected") {
-    state.timerHandle = setInterval(updateTimer, 1000);
-  }
-}
-
-function selectGroup(group, loadPass = true) {
-  state.selectedGroup = group;
-  document.querySelectorAll("#group-tabs .seg-btn").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.group === group);
-  });
-  $("#field-otp").classList.toggle("hidden", group !== "admins");
-
-  if (loadPass && $("#chk-remember").checked) {
-    const user = $("#input-user").value.trim();
-    if (user) {
-      invoke("get_saved_password", { group, username: user })
-        .then((pwd) => {
-          if (pwd) $("#input-pass").value = pwd;
-        })
-        .catch(() => {});
-    }
-  }
-}
-
-function renderGroupTabs(groups, activeGroup) {
-  const list = Array.isArray(groups) && groups.length ? groups : ["team", "admins"];
-  const wrap = $("#group-tabs");
-  wrap.innerHTML = "";
-  list.forEach((g) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "seg-btn";
-    btn.dataset.group = g;
-    btn.textContent = g === "team" ? "Team" : g === "admins" ? "Admins" : g;
-    btn.addEventListener("click", () => selectGroup(g, true));
-    wrap.appendChild(btn);
-  });
-  const chosen = list.includes(activeGroup) ? activeGroup : list[0];
-  selectGroup(chosen, false);
-}
-
-function renderSettingsUI() {
-  const s = state.settings;
-  if (!s) return;
-  $("#remote-server-val").textContent = s.cached_remote?.server || "—";
-  $("#remote-desk-val").textContent = s.cached_remote?.desk_url || "—";
-  $("#chk-custom-server").checked = !!s.use_custom_server;
-  $("#custom-server-fields").classList.toggle("hidden", !s.use_custom_server);
-  $("#input-custom-server").value = s.custom_server || "";
-  $("#input-custom-desk").value = s.custom_desk_url || "";
-  $("#input-custom-pin").value = s.custom_cert_pin || "";
-  $("#chk-autoconnect").checked = !!s.auto_connect;
-  $("#settings-update-status").textContent = `Установлена версия v${state.appVersion}`;
-}
-
-function renderNotice(notice) {
-  const el = $("#banner-notice");
-  if (notice && notice.trim()) {
-    el.textContent = notice.trim();
-    el.classList.remove("hidden");
-  } else {
-    el.classList.add("hidden");
-  }
-}
-
-function renderLogs() {
-  const box = $("#logs-box");
-  if (!state.logs.length) {
-    box.textContent = "Журнал пуст.";
-    return;
-  }
-  box.textContent = state.logs.join("\n");
+function appendLogLine(line) {
+  const box = $("#log-box");
+  const div = document.createElement("div");
+  div.className = "log-line";
+  if (/error|fail|ошибк|предупрежд|denied|invalid/i.test(line)) div.classList.add("log-err");
+  else if (/connected|применён|nrpt|ok|dtls/i.test(line)) div.classList.add("log-ok");
+  div.textContent = line;
+  box.appendChild(div);
   box.scrollTop = box.scrollHeight;
 }
 
-async function handleToggleVpn() {
-  if (state.vpnStatus.state === "connected" || state.vpnStatus.state === "connecting") {
-    await invoke("disconnect_vpn");
+async function selectGroup(grp) {
+  const g = grp === "admins" ? "admins" : "team";
+  appState.prefs.last_group = g;
+  $$("#group-seg .g-btn").forEach((b) => b.classList.toggle("active", b.dataset.group === g));
+  $("#sb-open-admin").classList.toggle("hidden", g !== "admins");
+  $("#btn-open-admin").classList.toggle("hidden", g !== "admins");
+  $("#mc-group").textContent = g;
+
+  const savedUser = g === "admins" ? appState.prefs.last_user_admins : appState.prefs.last_user_team;
+  $("#inp-user").value = savedUser || "";
+  $("#inp-pass").value = "";
+  if (savedUser) {
+    try {
+      const pw = await invoke("load_saved_password", { group: g, username: savedUser });
+      if (pw) $("#inp-pass").value = pw;
+    } catch (_) {}
+  }
+  updateFooter();
+}
+
+function updateFooter() {
+  const grp = appState.prefs.last_group || "team";
+  const usr = $("#inp-user").value.trim() || "не указан";
+  $("#foot-left").textContent = `Пользователь: ${usr} (${grp}) · Конфиг: ${appState.configSource}`;
+  $("#foot-right").textContent = `RAMORS VPN · v${appState.version}`;
+  $("#sb-version").textContent = `v${appState.version}`;
+}
+
+function renderStatus() {
+  const st = appState.status;
+  const orb = $("#btn-power");
+  const pill = $("#status-pill");
+  const pillTxt = $("#status-pill-text");
+  const errBox = $("#error-box");
+
+  orb.classList.remove("is-connected", "is-connecting");
+  pill.classList.remove("pill-on", "pill-wait", "pill-err", "pill-off");
+
+  const isConn = st.state === "connected";
+  const isBusy = st.state === "connecting" || st.state === "disconnecting";
+
+  $("#creds-form").classList.toggle("hidden", isConn);
+  $("#connected-actions").classList.toggle("hidden", !isConn);
+  $$("#group-seg .g-btn").forEach((b) => { b.disabled = isConn || isBusy; });
+
+  if (isConn) {
+    orb.classList.add("is-connected");
+    pill.classList.add("pill-on");
+    pillTxt.textContent = "ПОДКЛЮЧЕНО";
+    $("#hero-title").textContent = "Защищённое соединение активно";
+    $("#strip-info").textContent = `VPN IP: ${st.vpn_ip || "выдан"} · ${st.server || activeServer()}`;
+    $("#ca-ip").textContent = st.vpn_ip || "—";
+    $("#ca-dns").textContent = st.dns_applied ? `${st.dns_server} (NRPT OK)` : "Применяю NRPT...";
+    $("#mc-dns-status").textContent = st.dns_applied ? "NRPT активен" : "Настройка...";
+    $("#mc-dns-status").className = st.dns_applied ? "mc-val ok" : "mc-val";
+  } else if (isBusy) {
+    orb.classList.add("is-connecting");
+    pill.classList.add("pill-wait");
+    pillTxt.textContent = st.state === "connecting" ? "ПОДКЛЮЧЕНИЕ" : "ОТКЛЮЧЕНИЕ";
+    $("#hero-title").textContent = st.state === "connecting" ? "Установка туннеля..." : "Завершение сессии...";
+    $("#hero-sub").textContent = activeServer();
+    $("#strip-info").textContent = activeServer();
+    $("#mc-dns-status").textContent = "Ожидание";
+    $("#mc-dns-status").className = "mc-val";
+  } else if (st.state === "error") {
+    pill.classList.add("pill-err");
+    pillTxt.textContent = "ОШИБКА";
+    $("#hero-title").textContent = "Не удалось подключиться";
+    $("#hero-sub").textContent = "Проверьте данные или откройте журнал";
+    $("#strip-info").textContent = activeServer();
+    $("#mc-dns-status").textContent = "Отключён";
+    $("#mc-dns-status").className = "mc-val";
+  } else {
+    pill.classList.add("pill-off");
+    pillTxt.textContent = "ОТКЛЮЧЕНО";
+    $("#hero-title").textContent = "Готов к подключению";
+    $("#hero-sub").textContent = "Нажмите на щит для запуска туннеля";
+    $("#strip-info").textContent = activeServer();
+    $("#mc-dns-status").textContent = "Ожидание";
+    $("#mc-dns-status").className = "mc-val";
+  }
+
+  $("#proto-badge").textContent = st.tunnel || "OpenConnect · Wintun";
+  $("#mc-server").textContent = st.server || activeServer();
+  $("#mc-proto").textContent = st.tunnel || "OpenConnect";
+  $("#mc-dns-ip").textContent = st.dns_server || activeDns();
+  $("#mc-dns-zone").textContent = (appState.config.dns_domains || ["ramors.ru"]).map((d) => `*.${d}`).join(", ");
+
+  if (st.last_error) {
+    errBox.textContent = st.last_error;
+    errBox.classList.remove("hidden");
+  } else {
+    errBox.classList.add("hidden");
+  }
+
+  // Session timer
+  clearInterval(appState.timerHandle);
+  if (isConn && st.connected_at) {
+    const tick = () => {
+      const elapsed = Math.floor(Date.now() / 1000) - st.connected_at;
+      const fmt = formatDuration(elapsed);
+      $("#hero-sub").textContent = `В сети: ${fmt} · Группа: ${st.group || appState.prefs.last_group}`;
+      $("#ca-timer").textContent = fmt;
+    };
+    tick();
+    appState.timerHandle = setInterval(tick, 1000);
+  }
+  updateFooter();
+}
+
+async function handlePowerClick() {
+  const s = appState.status.state;
+  if (s === "connected" || s === "connecting") {
+    await invoke("vpn_disconnect").catch((e) => showToast(String(e), true));
     return;
   }
 
-  const username = $("#input-user").value.trim();
-  const password = $("#input-pass").value;
-  const otp = $("#input-otp").value.trim();
+  const group = appState.prefs.last_group || "team";
+  const username = $("#inp-user").value.trim();
+  const password = $("#inp-pass").value;
+  const otp = $("#inp-otp").value.trim();
   const remember = $("#chk-remember").checked;
 
   if (!username || !password) {
-    showError("Введите логин и пароль.");
+    showToast("Введите логин и пароль VPN", true);
+    $("#inp-user").focus();
     return;
   }
 
-  showError("");
+  // Persist prefs & password in Windows Credential Manager
+  if (group === "admins") appState.prefs.last_user_admins = username;
+  else appState.prefs.last_user_team = username;
+  appState.prefs.remember_password = remember;
+
+  await invoke("save_user_prefs", { prefs: appState.prefs }).catch(() => {});
+  await invoke("save_saved_password", {
+    group,
+    username,
+    password: remember ? password : "",
+  }).catch(() => {});
+
   try {
-    await invoke("connect_vpn", {
-      group: state.selectedGroup,
-      username,
-      password,
-      otp: otp || null,
-      remember,
+    await invoke("vpn_connect", {
+      req: {
+        server: activeServer(),
+        group,
+        username,
+        password,
+        otp: otp || null,
+        dns_server: activeDns(),
+      },
     });
-  } catch (err) {
-    showError(String(err));
+  } catch (e) {
+    showToast(String(e), true);
   }
 }
 
-async function runUpdateCheck(manual = false) {
-  if (manual) {
-    $("#settings-update-status").textContent = "Проверка обновлений...";
-  }
+async function runDiagnostics() {
+  const btn = $("#btn-run-diag");
+  btn.disabled = true;
+  btn.textContent = "Проверка...";
   try {
-    const res = await invoke("check_update");
-    if (res.available) {
-      $("#update-text").textContent = `Доступна версия v${res.version}`;
-      $("#banner-update").classList.remove("hidden");
-      $("#settings-update-status").textContent = `Найдена новая версия v${res.version}`;
-    } else if (manual) {
-      $("#settings-update-status").textContent = `Установлена последняя версия (v${state.appVersion})`;
+    const r = await invoke("diagnose_dns", { dnsOverride: activeDns(), host: "desk.ramors.ru" });
+    const rows = [
+      ["#dg-adapter", r.adapter_ok, r.adapter_info],
+      ["#dg-nrpt", r.nrpt_ok, r.nrpt_info],
+      ["#dg-direct", r.direct_dns_ok, r.direct_dns_info],
+      ["#dg-system", r.system_dns_ok, r.system_dns_info],
+      ["#dg-tcp", r.desk_tcp_ok, r.desk_tcp_info],
+    ];
+    for (const [sel, ok, text] of rows) {
+      const el = $(sel);
+      el.textContent = text;
+      const dot = el.closest(".diag-row")?.querySelector(".d-dot");
+      if (dot) dot.className = `d-dot ${ok ? "ok" : "err"}`;
     }
-  } catch (err) {
-    if (manual) {
-      $("#settings-update-status").textContent = `Не удалось проверить: ${err}`;
+    showToast(r.system_dns_ok && r.desk_tcp_ok ? "DNS и доска работают!" : "Обнаружены проблемы DNS/маршрута", !(r.system_dns_ok && r.desk_tcp_ok));
+  } catch (e) {
+    showToast(String(e), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Запустить проверку";
+  }
+}
+
+async function reapplyDnsNow() {
+  try {
+    const msg = await invoke("reapply_dns", { dnsOverride: activeDns() });
+    showToast("DNS / NRPT применён и кэш очищен");
+    appendLogLine(`[UI] ${msg}`);
+  } catch (e) {
+    showToast(String(e), true);
+  }
+}
+
+async function checkUpdates(silent = true) {
+  try {
+    const upd = await invoke("check_app_update");
+    if (upd.available) {
+      $("#update-text").textContent = `Доступна новая версия RAMORS VPN v${upd.version}`;
+      $("#update-bar").classList.remove("hidden");
+      $("#upd-status").textContent = `Найдена версия v${upd.version}`;
+    } else if (!silent) {
+      $("#upd-status").textContent = `Установлена актуальная версия v${appState.version}`;
+      showToast("У вас последняя версия");
     }
+  } catch (e) {
+    if (!silent) showToast(`Проверка обновлений: ${e}`, true);
   }
 }
 
 async function boot() {
-  $("#btn-minimize").addEventListener("click", () => appWindow.minimize());
-  $("#btn-close").addEventListener("click", () => appWindow.hide());
+  // Titlebar controls
+  $("#win-min").addEventListener("click", () => tauriWindow?.getCurrentWindow()?.minimize());
+  $("#win-close").addEventListener("click", () => tauriWindow?.getCurrentWindow()?.close());
 
-  $("#btn-theme").addEventListener("click", async () => {
-    const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
-    setTheme(next);
-    if (state.settings) {
-      state.settings.theme = next;
-      await invoke("update_settings", { settings: state.settings }).catch(() => {});
-    }
+  // Navigation
+  $("#sb-nav").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-tab]");
+    if (b) switchTab(b.dataset.tab);
   });
 
-  $("#btn-settings").addEventListener("click", async () => {
-    renderSettingsUI();
-    state.logs = await invoke("get_vpn_logs").catch(() => []);
-    renderLogs();
-    $("#view-settings").classList.remove("hidden");
-  });
-  $("#btn-back").addEventListener("click", () => {
-    $("#view-settings").classList.add("hidden");
+  // Group switch
+  $("#group-seg").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-group]");
+    if (b && !b.disabled) selectGroup(b.dataset.group);
   });
 
-  $("#chk-custom-server").addEventListener("change", (e) => {
-    $("#custom-server-fields").classList.toggle("hidden", !e.target.checked);
+  // Theme switch
+  $("#theme-seg").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-theme-val]");
+    if (b) applyTheme(b.dataset.themeVal);
   });
 
-  $("#btn-save-settings").addEventListener("click", async () => {
-    if (!state.settings) return;
-    state.settings.use_custom_server = $("#chk-custom-server").checked;
-    state.settings.custom_server = $("#input-custom-server").value.trim();
-    state.settings.custom_desk_url = $("#input-custom-desk").value.trim();
-    state.settings.custom_cert_pin = $("#input-custom-pin").value.trim();
-    state.settings.auto_connect = $("#chk-autoconnect").checked;
-
-    try {
-      state.settings = await invoke("update_settings", { settings: state.settings });
-      state.effectiveServer =
-        state.settings.use_custom_server && state.settings.custom_server
-          ? state.settings.custom_server
-          : state.settings.cached_remote.server;
-      $("#status-sub").textContent = state.vpnStatus.server || state.effectiveServer;
-      $("#view-settings").classList.add("hidden");
-    } catch (err) {
-      showError(String(err));
-    }
-  });
-
-  $("#btn-refresh-config").addEventListener("click", async () => {
-    const btn = $("#btn-refresh-config");
-    btn.textContent = "...";
-    try {
-      const remote = await invoke("refresh_remote_config");
-      state.settings.cached_remote = remote;
-      renderSettingsUI();
-      renderGroupTabs(remote.groups, state.selectedGroup);
-      renderNotice(remote.notice);
-      if (!state.settings.use_custom_server) {
-        state.effectiveServer = remote.server;
-        $("#status-sub").textContent = state.vpnStatus.server || state.effectiveServer;
-      }
-      $("#meta-config-status").textContent = "Конфиг: обновлён с GitHub";
-    } catch (err) {
-      $("#meta-config-status").textContent = "Конфиг: оффлайн (кэш)";
-      showError(String(err));
-    } finally {
-      btn.textContent = "Обновить";
-    }
-  });
-
-  $("#btn-power").addEventListener("click", handleToggleVpn);
-  $("#vpn-form").addEventListener("submit", (e) => {
-    e.preventDefault();
-    handleToggleVpn();
-  });
-
-  $("#btn-toggle-pass").addEventListener("click", () => {
-    const inp = $("#input-pass");
+  // Password eye & 2FA toggle
+  $("#btn-eye").addEventListener("click", () => {
+    const inp = $("#inp-pass");
     inp.type = inp.type === "password" ? "text" : "password";
   });
-
-  $("#input-user").addEventListener("blur", () => {
-    if ($("#chk-remember").checked) {
-      const user = $("#input-user").value.trim();
-      if (user && !$("#input-pass").value) {
-        invoke("get_saved_password", { group: state.selectedGroup, username: user })
-          .then((pwd) => {
-            if (pwd) $("#input-pass").value = pwd;
-          })
-          .catch(() => {});
-      }
-    }
+  $("#btn-toggle-otp").addEventListener("click", () => {
+    $("#otp-row").classList.toggle("hidden");
   });
 
-  $("#btn-open-desk").addEventListener("click", () => {
-    invoke("open_desk").catch((err) => showError(String(err)));
+  // Main actions
+  $("#btn-power").addEventListener("click", handlePowerClick);
+  $("#inp-pass").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") handlePowerClick();
   });
 
+  // External links
+  const openDesk = () => invoke("open_external_url", { url: appState.config.desk_url }).catch((e) => showToast(String(e), true));
+  const openAdmin = () => invoke("open_external_url", { url: appState.config.admin_panel_url }).catch((e) => showToast(String(e), true));
+  $("#sb-open-desk").addEventListener("click", openDesk);
+  $("#btn-open-desk").addEventListener("click", openDesk);
+  $("#sb-open-admin").addEventListener("click", openAdmin);
+  $("#btn-open-admin").addEventListener("click", openAdmin);
+
+  // Quick & Diagnostic actions
+  $("#btn-quick-dns").addEventListener("click", reapplyDnsNow);
+  $("#btn-reapply-dns").addEventListener("click", reapplyDnsNow);
+  $("#btn-quick-diag").addEventListener("click", () => {
+    switchTab("diag");
+    runDiagnostics();
+  });
+  $("#btn-run-diag").addEventListener("click", runDiagnostics);
+
+  // Logs
   $("#btn-copy-logs").addEventListener("click", async () => {
     try {
-      await navigator.clipboard.writeText(state.logs.join("\n"));
-      $("#btn-copy-logs").textContent = "Скопировано";
-      setTimeout(() => ($("#btn-copy-logs").textContent = "Копировать"), 1500);
+      await navigator.clipboard.writeText($("#log-box").innerText);
+      showToast("Журнал скопирован");
     } catch (_) {}
   });
   $("#btn-clear-logs").addEventListener("click", async () => {
-    await invoke("clear_vpn_logs").catch(() => {});
-    state.logs = [];
-    renderLogs();
+    await invoke("clear_logs").catch(() => {});
+    $("#log-box").innerHTML = "";
   });
 
-  $("#btn-check-update").addEventListener("click", () => runUpdateCheck(true));
+  // Settings save
+  $("#btn-save-settings").addEventListener("click", async () => {
+    appState.prefs.minimize_to_tray = $("#set-tray").checked;
+    appState.prefs.custom_server = $("#set-server").value.trim();
+    appState.prefs.custom_dns = $("#set-dns").value.trim();
+    try {
+      await invoke("save_user_prefs", { prefs: appState.prefs });
+      renderStatus();
+      showToast("Настройки сохранены");
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  });
+
+  // Updater
+  $("#btn-check-update").addEventListener("click", () => checkUpdates(false));
   $("#btn-install-update").addEventListener("click", async () => {
     const btn = $("#btn-install-update");
     btn.disabled = true;
     btn.textContent = "Загрузка...";
     try {
-      await invoke("install_update");
-    } catch (err) {
+      await invoke("install_app_update");
+    } catch (e) {
+      showToast(`Ошибка обновления: ${e}`, true);
       btn.disabled = false;
       btn.textContent = "Обновить";
-      showError(String(err));
     }
   });
 
-  await listen("vpn-status", (event) => {
-    applyVpnStatus(event.payload);
-  });
-  await listen("vpn-log", (event) => {
-    state.logs.push(event.payload);
-    if (state.logs.length > 300) state.logs.shift();
-    if (!$("#view-settings").classList.contains("hidden")) {
-      renderLogs();
-    }
-  });
+  // Listen to backend events
+  if (tauriEvent) {
+    await tauriEvent.listen("vpn-log", (ev) => appendLogLine(String(ev.payload)));
+    await tauriEvent.listen("vpn-state", (ev) => {
+      appState.status = ev.payload;
+      renderStatus();
+    });
+  }
 
+  // Bootstrap from Rust backend
   try {
-    const data = await invoke("init_app");
-    state.settings = data.settings;
-    state.effectiveServer = data.effective_server;
-    state.effectiveDeskUrl = data.effective_desk_url;
-    state.appVersion = data.app_version;
+    const data = await invoke("get_bootstrap");
+    appState.version = data.version || "1.1.0";
+    appState.config = data.config || appState.config;
+    appState.configSource = data.config_source || "Встроенный";
+    appState.prefs = { ...appState.prefs, ...(data.prefs || {}) };
+    appState.status = data.status || appState.status;
 
-    setTheme(data.settings.theme);
-    $("#meta-version").textContent = `v${data.app_version}`;
-    $("#meta-config-status").textContent = data.remote_synced
-      ? "Конфиг: GitHub OK"
-      : "Конфиг: локальный кэш";
+    applyTheme(appState.prefs.theme);
+    $("#chk-remember").checked = !!appState.prefs.remember_password;
+    $("#set-tray").checked = !!appState.prefs.minimize_to_tray;
+    $("#set-server").value = appState.prefs.custom_server || "";
+    $("#set-dns").value = appState.prefs.custom_dns || "";
 
-    renderGroupTabs(data.settings.cached_remote?.groups, data.settings.selected_group);
-    renderNotice(data.settings.cached_remote?.notice);
-
-    $("#input-user").value = data.settings.last_username || "";
-    $("#input-pass").value = data.saved_password || "";
-    $("#chk-remember").checked = !!data.settings.remember_credentials;
-
-    applyVpnStatus(data.vpn_status);
-
-    setTimeout(() => runUpdateCheck(false), 2500);
-
-    if (
-      data.settings.auto_connect &&
-      data.vpn_status.state === "disconnected" &&
-      data.settings.last_username &&
-      data.saved_password
-    ) {
-      handleToggleVpn();
+    if (appState.config.notice && appState.config.notice.trim()) {
+      $("#notice-bar").textContent = appState.config.notice.trim();
+      $("#notice-bar").classList.remove("hidden");
     }
-  } catch (err) {
-    showError(`Ошибка инициализации: ${err}`);
+
+    $("#log-box").innerHTML = "";
+    (data.logs || []).forEach(appendLogLine);
+
+    await selectGroup(appState.prefs.last_group);
+    renderStatus();
+    checkUpdates(true);
+  } catch (e) {
+    renderStatus();
+    appendLogLine(`[UI] ${e}`);
   }
 }
 

@@ -1,289 +1,346 @@
 mod config;
 mod vpn;
 
-use config::{fetch_remote_config, load_settings, save_settings, AppSettings, RemoteConfig};
-use serde::Serialize;
-use tauri::{
-    image::Image,
-    menu::{Menu, MenuItem, PredefinedMenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, State, WindowEvent,
+use config::{fetch_remote_config, load_prefs, save_prefs, ConfigLoadResult, RemoteConfig, UserPrefs};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, State, WindowEvent};
+use tokio::sync::Mutex;
+use vpn::{
+    apply_windows_dns, cleanup_windows_dns_sync, run_dns_diagnostics, start_vpn, stop_vpn,
+    DnsDiagResult, VpnManager, VpnStatus,
 };
-use tauri_plugin_opener::OpenerExt;
-use tauri_plugin_updater::UpdaterExt;
-use vpn::{VpnManager, VpnStatus};
 
-const KEYRING_SERVICE: &str = "RAMORS VPN";
-const TRAY_OFF_BYTES: &[u8] = include_bytes!("../icons/tray-off.png");
+const KEYRING_SERVICE: &str = "RAMORS_VPN_Windows";
+const TRAY_ID: &str = "ramors-tray";
 
-#[derive(Debug, Serialize)]
-struct InitialPayload {
-    settings: AppSettings,
-    saved_password: String,
-    effective_server: String,
-    effective_desk_url: String,
-    effective_cert_pin: String,
-    remote_synced: bool,
-    remote_error: Option<String>,
-    app_version: String,
-    vpn_status: VpnStatus,
+pub struct AppState {
+    pub vpn: Arc<VpnManager>,
+    pub remote_config: Mutex<ConfigLoadResult>,
 }
 
 #[derive(Debug, Serialize)]
-struct UpdateInfo {
-    available: bool,
-    version: Option<String>,
-    notes: Option<String>,
+pub struct BootstrapPayload {
+    pub version: String,
+    pub config: RemoteConfig,
+    pub config_source: String,
+    pub prefs: UserPrefs,
+    pub status: VpnStatus,
+    pub logs: Vec<String>,
 }
 
-fn keyring_key(group: &str, username: &str) -> String {
-    format!("{}:{}", group.trim(), username.trim())
+#[derive(Debug, Deserialize)]
+pub struct ConnectRequest {
+    pub server: String,
+    pub group: String,
+    pub username: String,
+    pub password: String,
+    pub otp: Option<String>,
+    pub dns_server: Option<String>,
 }
 
-fn load_password(group: &str, username: &str) -> String {
-    if username.trim().is_empty() {
-        return String::new();
-    }
-    let key = keyring_key(group, username);
-    keyring::Entry::new(KEYRING_SERVICE, &key)
-        .and_then(|e| e.get_password())
-        .unwrap_or_default()
-}
 
-fn store_password(group: &str, username: &str, password: &str) {
-    if username.trim().is_empty() {
-        return;
-    }
-    let key = keyring_key(group, username);
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &key) {
-        let _ = entry.set_password(password);
-    }
-}
-
-fn delete_password(group: &str, username: &str) {
-    if username.trim().is_empty() {
-        return;
-    }
-    let key = keyring_key(group, username);
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &key) {
-        let _ = entry.delete_credential();
+pub fn update_tray_icon(app: &AppHandle, connected: bool) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let bytes: &[u8] = if connected {
+            include_bytes!("../icons/tray-on.png")
+        } else {
+            include_bytes!("../icons/tray-off.png")
+        };
+        if let Ok(img) = Image::from_bytes(bytes) {
+            let _ = tray.set_icon(Some(img));
+        }
+        let tip = if connected {
+            "RAMORS VPN — Подключено"
+        } else {
+            "RAMORS VPN — Отключено"
+        };
+        let _ = tray.set_tooltip(Some(tip));
     }
 }
 
 #[tauri::command]
-async fn init_app(app: AppHandle, vpn: State<'_, VpnManager>) -> Result<InitialPayload, String> {
-    let mut settings = load_settings(&app);
-    let (remote_synced, remote_error) = match fetch_remote_config().await {
-        Ok(remote) => {
-            settings.cached_remote = remote;
-            let _ = save_settings(&app, &settings);
-            (true, None)
-        }
-        Err(err) => (false, Some(err)),
-    };
+async fn get_bootstrap(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<BootstrapPayload, String> {
+    let loaded = fetch_remote_config().await;
+    {
+        let mut cfg_slot = state.remote_config.lock().await;
+        *cfg_slot = loaded.clone();
+    }
+    let prefs = load_prefs();
+    let status = state.vpn.status.lock().await.clone();
+    let logs = state.vpn.get_logs().await;
 
-    let saved_password = if settings.remember_credentials {
-        load_password(&settings.selected_group, &settings.last_username)
-    } else {
-        String::new()
-    };
-
-    let effective_server = settings.effective_server();
-    let effective_desk_url = settings.effective_desk_url();
-    let effective_cert_pin = settings.effective_cert_pin();
-    let vpn_status = vpn.get_status().await;
-
-    Ok(InitialPayload {
-        settings,
-        saved_password,
-        effective_server,
-        effective_desk_url,
-        effective_cert_pin,
-        remote_synced,
-        remote_error,
-        app_version: app.package_info().version.to_string(),
-        vpn_status,
+    Ok(BootstrapPayload {
+        version: app.package_info().version.to_string(),
+        config: loaded.config,
+        config_source: loaded.source,
+        prefs,
+        status,
+        logs,
     })
 }
 
 #[tauri::command]
-async fn refresh_remote_config(app: AppHandle) -> Result<RemoteConfig, String> {
-    let remote = fetch_remote_config().await?;
-    let mut settings = load_settings(&app);
-    settings.cached_remote = remote.clone();
-    save_settings(&app, &settings)?;
-    Ok(remote)
+fn save_user_prefs(prefs: UserPrefs) -> Result<(), String> {
+    save_prefs(&prefs)
 }
 
 #[tauri::command]
-async fn update_settings(app: AppHandle, settings: AppSettings) -> Result<AppSettings, String> {
-    save_settings(&app, &settings)?;
-    Ok(settings)
+fn load_saved_password(group: String, username: String) -> Result<String, String> {
+    let key = format!("{}:{}", group.trim(), username.trim());
+    if username.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let entry = keyring::Entry::new(KEYRING_SERVICE, &key).map_err(|e| e.to_string())?;
+    match entry.get_password() {
+        Ok(p) => Ok(p),
+        Err(_) => Ok(String::new()),
+    }
 }
 
 #[tauri::command]
-async fn get_saved_password(group: String, username: String) -> String {
-    load_password(&group, &username)
+fn save_saved_password(group: String, username: String, password: String) -> Result<(), String> {
+    let key = format!("{}:{}", group.trim(), username.trim());
+    if username.trim().is_empty() {
+        return Ok(());
+    }
+    let entry = keyring::Entry::new(KEYRING_SERVICE, &key).map_err(|e| e.to_string())?;
+    if password.is_empty() {
+        let _ = entry.delete_password();
+    } else {
+        entry.set_password(&password).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
-async fn connect_vpn(
+async fn vpn_connect(
     app: AppHandle,
-    vpn: State<'_, VpnManager>,
-    group: String,
-    username: String,
-    password: String,
-    otp: Option<String>,
-    remember: bool,
+    state: State<'_, AppState>,
+    req: ConnectRequest,
 ) -> Result<(), String> {
-    if username.trim().is_empty() || password.is_empty() {
-        return Err("Введите логин и пароль.".to_string());
-    }
-
-    let mut settings = load_settings(&app);
-    settings.selected_group = group.clone();
-    settings.last_username = username.trim().to_string();
-    settings.remember_credentials = remember;
-    let _ = save_settings(&app, &settings);
-
-    if remember {
-        store_password(&group, &username, &password);
+    let cfg = state.remote_config.lock().await.config.clone();
+    let server = if req.server.trim().is_empty() {
+        cfg.server.clone()
     } else {
-        delete_password(&group, &username);
-    }
-
-    let server = settings.effective_server();
-    let cert_pin = settings.effective_cert_pin();
-    let pin_opt = if cert_pin.is_empty() {
-        None
-    } else {
-        Some(cert_pin)
+        req.server.trim().to_string()
     };
+    let dns_ip = req
+        .dns_server
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| cfg.dns_server.clone());
 
-    vpn.connect(
+    if req.username.trim().is_empty() || req.password.is_empty() {
+        return Err("Введите логин и пароль для подключения.".to_string());
+    }
+
+    start_vpn(
+        state.vpn.clone(),
         app,
         server,
-        group,
-        username.trim().to_string(),
-        password,
-        otp,
-        pin_opt,
+        req.group.trim().to_string(),
+        req.username.trim().to_string(),
+        req.password,
+        req.otp,
+        dns_ip,
+        cfg.dns_domains,
     )
     .await
 }
 
 #[tauri::command]
-async fn disconnect_vpn(app: AppHandle, vpn: State<'_, VpnManager>) -> Result<(), String> {
-    vpn.disconnect(app).await;
+async fn vpn_disconnect(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    stop_vpn(state.vpn.clone(), app).await;
     Ok(())
 }
 
 #[tauri::command]
-async fn get_vpn_logs(vpn: State<'_, VpnManager>) -> Result<Vec<String>, String> {
-    Ok(vpn.get_logs().await)
+async fn vpn_status(state: State<'_, AppState>) -> Result<VpnStatus, String> {
+    Ok(state.vpn.status.lock().await.clone())
 }
 
 #[tauri::command]
-async fn clear_vpn_logs(vpn: State<'_, VpnManager>) -> Result<(), String> {
-    vpn.clear_logs().await;
+async fn get_logs(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    Ok(state.vpn.get_logs().await)
+}
+
+#[tauri::command]
+async fn clear_logs(state: State<'_, AppState>) -> Result<(), String> {
+    state.vpn.clear_logs().await;
     Ok(())
 }
 
 #[tauri::command]
-async fn open_desk(app: AppHandle) -> Result<(), String> {
-    let settings = load_settings(&app);
-    let url = settings.effective_desk_url();
-    app.opener()
-        .open_url(url, None::<String>)
-        .map_err(|e| e.to_string())
+async fn reapply_dns(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    dns_override: Option<String>,
+) -> Result<String, String> {
+    let cfg = state.remote_config.lock().await.config.clone();
+    let dns_ip = dns_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| cfg.dns_server.clone());
+
+    let msg = apply_windows_dns(&dns_ip, &cfg.dns_domains).await?;
+    {
+        let mut st = state.vpn.status.lock().await;
+        st.dns_server = dns_ip;
+        st.dns_applied = true;
+    }
+    state
+        .vpn
+        .push_log(&app, format!("Ручное применение DNS/NRPT: {}", msg))
+        .await;
+    state.vpn.emit_status(&app).await;
+    Ok(msg)
 }
 
 #[tauri::command]
-async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
+async fn diagnose_dns(
+    state: State<'_, AppState>,
+    dns_override: Option<String>,
+    host: Option<String>,
+) -> Result<DnsDiagResult, String> {
+    let cfg = state.remote_config.lock().await.config.clone();
+    let dns_ip = dns_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| cfg.dns_server.clone());
+    let test_host = host.unwrap_or_else(|| "desk.ramors.ru".to_string());
+    Ok(run_dns_diagnostics(&dns_ip, &test_host).await)
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let clean = url.trim();
+    if !clean.starts_with("http://") && !clean.starts_with("https://") {
+        return Err("Разрешены только адреса http:// и https://".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", clean])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct UpdateInfo {
+    pub available: bool,
+    pub version: String,
+    pub body: String,
+}
+
+#[tauri::command]
+async fn check_app_update(app: AppHandle) -> Result<UpdateInfo, String> {
+    use tauri_plugin_updater::UpdaterExt;
     let updater = app.updater().map_err(|e| e.to_string())?;
-    match updater.check().await.map_err(|e| e.to_string())? {
-        Some(update) => Ok(UpdateInfo {
+    match updater.check().await {
+        Ok(Some(upd)) => Ok(UpdateInfo {
             available: true,
-            version: Some(update.version),
-            notes: update.body,
+            version: upd.version.clone(),
+            body: upd.body.clone().unwrap_or_default(),
         }),
-        None => Ok(UpdateInfo {
+        Ok(None) => Ok(UpdateInfo {
             available: false,
-            version: None,
-            notes: None,
+            version: app.package_info().version.to_string(),
+            body: String::new(),
         }),
+        Err(e) => Err(e.to_string()),
     }
 }
 
 #[tauri::command]
-async fn install_update(app: AppHandle, vpn: State<'_, VpnManager>) -> Result<(), String> {
+async fn install_app_update(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_updater::UpdaterExt;
     let updater = app.updater().map_err(|e| e.to_string())?;
-    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
-        return Err("Обновление не найдено.".to_string());
-    };
-    vpn.disconnect(app.clone()).await;
-    update
-        .download_and_install(|_chunk, _total| {}, || {})
-        .await
-        .map_err(|e| format!("Ошибка установки обновления: {}", e))?;
-    app.restart();
-}
-
-fn show_main_window(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
+    if let Some(upd) = updater.check().await.map_err(|e| e.to_string())? {
+        upd.download_and_install(|_, _| {}, || {})
+            .await
+            .map_err(|e| e.to_string())?;
+        app.restart();
     }
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let vpn_manager = VpnManager::new();
+    // Clean any leftover NRPT rules from a previous abnormal exit
+    cleanup_windows_dns_sync();
+
+    let vpn_mgr = Arc::new(VpnManager::new());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main_window(app);
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
         }))
-        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(vpn_manager)
+        .manage(AppState {
+            vpn: vpn_mgr.clone(),
+            remote_config: Mutex::new(ConfigLoadResult {
+                config: RemoteConfig::default(),
+                source: "Инициализация".to_string(),
+            }),
+        })
         .setup(|app| {
             let show_i = MenuItem::with_id(app, "show", "Открыть RAMORS VPN", true, None::<&str>)?;
-            let desk_i = MenuItem::with_id(app, "desk", "Открыть RAMORS DESK", true, None::<&str>)?;
-            let sep = PredefinedMenuItem::separator(app)?;
             let disc_i = MenuItem::with_id(app, "disconnect", "Отключить VPN", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_i, &disc_i, &quit_i])?;
 
-            let menu = Menu::with_items(app, &[&show_i, &desk_i, &sep, &disc_i, &quit_i])?;
-            let tray_icon = Image::from_bytes(TRAY_OFF_BYTES)?;
+            let icon = Image::from_bytes(include_bytes!("../icons/tray-off.png"))?;
 
-            TrayIconBuilder::with_id("main-tray")
-                .icon(tray_icon)
+            TrayIconBuilder::with_id(TRAY_ID)
+                .icon(icon)
                 .tooltip("RAMORS VPN — Отключено")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => show_main_window(app),
-                    "desk" => {
-                        let settings = load_settings(app);
-                        let _ = app
-                            .opener()
-                            .open_url(settings.effective_desk_url(), None::<String>);
+                    "show" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
                     }
                     "disconnect" => {
-                        let app_h = app.clone();
-                        let mgr = app.state::<VpnManager>().inner().clone();
+                        let app_c = app.clone();
+                        let state = app.state::<AppState>();
+                        let mgr = state.vpn.clone();
                         tauri::async_runtime::spawn(async move {
-                            mgr.disconnect(app_h).await;
+                            stop_vpn(mgr, app_c).await;
                         });
                     }
                     "quit" => {
-                        let app_h = app.clone();
-                        let mgr = app.state::<VpnManager>().inner().clone();
+                        let app_c = app.clone();
+                        let state = app.state::<AppState>();
+                        let mgr = state.vpn.clone();
                         tauri::async_runtime::spawn(async move {
-                            mgr.disconnect(app_h.clone()).await;
-                            app_h.exit(0);
+                            stop_vpn(mgr, app_c.clone()).await;
+                            cleanup_windows_dns_sync();
+                            app_c.exit(0);
                         });
                     }
                     _ => {}
@@ -295,7 +352,12 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        show_main_window(tray.app_handle());
+                        let app = tray.app_handle();
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
                     }
                 })
                 .build(app)?;
@@ -304,22 +366,30 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+                let prefs = load_prefs();
+                if prefs.minimize_to_tray {
+                    let _ = window.hide();
+                    api.prevent_close();
+                } else {
+                    cleanup_windows_dns_sync();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
-            init_app,
-            refresh_remote_config,
-            update_settings,
-            get_saved_password,
-            connect_vpn,
-            disconnect_vpn,
-            get_vpn_logs,
-            clear_vpn_logs,
-            open_desk,
-            check_update,
-            install_update,
+            get_bootstrap,
+            save_user_prefs,
+            load_saved_password,
+            save_saved_password,
+            vpn_connect,
+            vpn_disconnect,
+            vpn_status,
+            get_logs,
+            clear_logs,
+            reapply_dns,
+            diagnose_dns,
+            open_external_url,
+            check_app_update,
+            install_app_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running RAMORS VPN");

@@ -1,10 +1,10 @@
 {
   "server": "ramors-vpn.duckdns.org:8443",
   "desk_url": "http://desk.ramors.ru",
-  "groups": [
-    "team",
-    "admins"
+  "admin_panel_url": "https://vpn.ramors.ru",
+  "dns_server": "192.168.31.55",
+  "dns_domains": [
+    "ramors.ru"
   ],
-  "default_group": "team",
   "notice": ""
 }

@@ -1,17 +1,73 @@
 use chrono::Local;
-use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use tauri::{image::Image, AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Child;
+use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-const TRAY_OFF_BYTES: &[u8] = include_bytes!("../icons/tray-off.png");
-const TRAY_ON_BYTES: &[u8] = include_bytes!("../icons/tray-on.png");
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Disconnecting,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VpnStatus {
+    pub state: ConnectionState,
+    pub vpn_ip: String,
+    pub server: String,
+    pub group: String,
+    pub username: String,
+    pub tunnel: String,
+    pub dns_server: String,
+    pub dns_applied: bool,
+    pub connected_at: Option<i64>,
+    pub last_error: String,
+}
+
+impl Default for VpnStatus {
+    fn default() -> Self {
+        Self {
+            state: ConnectionState::Disconnected,
+            vpn_ip: String::new(),
+            server: String::new(),
+            group: String::new(),
+            username: String::new(),
+            tunnel: "OpenConnect · Wintun".to_string(),
+            dns_server: String::new(),
+            dns_applied: false,
+            connected_at: None,
+            last_error: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DnsDiagResult {
+    pub adapter_ok: bool,
+    pub adapter_info: String,
+    pub nrpt_ok: bool,
+    pub nrpt_info: String,
+    pub direct_dns_ok: bool,
+    pub direct_dns_info: String,
+    pub system_dns_ok: bool,
+    pub system_dns_info: String,
+    pub desk_tcp_ok: bool,
+    pub desk_tcp_info: String,
+    pub dns_server: String,
+}
 
 #[cfg(windows)]
 pub struct JobGuard {
@@ -25,39 +81,45 @@ unsafe impl Sync for JobGuard {}
 
 #[cfg(windows)]
 impl JobGuard {
-    pub fn attach_child(child: &Child) -> Option<Self> {
-        use std::ffi::c_void;
-        use windows_sys::Win32::Foundation::CloseHandle;
+    pub fn new() -> Option<Self> {
+        use std::mem::{size_of, zeroed};
         use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         };
-
-        let raw_proc = child.raw_handle()?;
         unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if job.is_null() {
+            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if h.is_null() {
                 return None;
             }
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let ok_set = SetInformationJobObject(
-                job,
+            let ok = SetInformationJobObject(
+                h,
                 JobObjectExtendedLimitInformation,
-                &info as *const _ as *const c_void,
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                &info as *const _ as *const _,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             );
-            if ok_set == 0 {
-                CloseHandle(job);
+            if ok == 0 {
+                windows_sys::Win32::Foundation::CloseHandle(h);
                 return None;
             }
-            let ok_assign = AssignProcessToJobObject(job, raw_proc);
-            if ok_assign == 0 {
-                CloseHandle(job);
-                return None;
+            Some(Self { handle: h })
+        }
+    }
+
+    pub fn assign_pid(&self, pid: u32) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        };
+        unsafe {
+            let proc_h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if !proc_h.is_null() {
+                let _ = AssignProcessToJobObject(self.handle, proc_h);
+                CloseHandle(proc_h);
             }
-            Some(Self { handle: job })
         }
     }
 }
@@ -73,439 +135,651 @@ impl Drop for JobGuard {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct VpnStatus {
-    pub state: String, // "disconnected" | "connecting" | "connected" | "error"
-    pub ip: Option<String>,
-    pub server: Option<String>,
-    pub group: Option<String>,
-    pub connected_at: Option<i64>,
-    pub error: Option<String>,
-}
-
-impl Default for VpnStatus {
-    fn default() -> Self {
-        Self {
-            state: "disconnected".to_string(),
-            ip: None,
-            server: None,
-            group: None,
-            connected_at: None,
-            error: None,
-        }
-    }
-}
-
-pub struct VpnInner {
-    pub status: VpnStatus,
-    pub child: Option<Child>,
+pub struct VpnManager {
+    pub status: Mutex<VpnStatus>,
+    pub logs: Mutex<VecDeque<String>>,
+    pub child: Mutex<Option<Child>>,
+    pub dns_domains: Mutex<Vec<String>>,
     #[cfg(windows)]
     pub job: Option<JobGuard>,
-    pub session_id: u64,
-    pub logs: VecDeque<String>,
-}
-
-#[derive(Clone)]
-pub struct VpnManager {
-    pub inner: Arc<Mutex<VpnInner>>,
 }
 
 impl VpnManager {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(VpnInner {
-                status: VpnStatus::default(),
-                child: None,
-                #[cfg(windows)]
-                job: None,
-                session_id: 0,
-                logs: VecDeque::with_capacity(300),
-            })),
+            status: Mutex::new(VpnStatus::default()),
+            logs: Mutex::new(VecDeque::with_capacity(400)),
+            child: Mutex::new(None),
+            dns_domains: Mutex::new(vec!["ramors.ru".to_string()]),
+            #[cfg(windows)]
+            job: JobGuard::new(),
         }
     }
 
-    pub async fn get_status(&self) -> VpnStatus {
-        self.inner.lock().await.status.clone()
-    }
-
-    pub async fn get_logs(&self) -> Vec<String> {
-        self.inner.lock().await.logs.iter().cloned().collect()
-    }
-
-    pub async fn clear_logs(&self) {
-        self.inner.lock().await.logs.clear();
-    }
-
-    async fn push_log(&self, app: &AppHandle, line: String) {
+    pub async fn push_log(&self, app: &AppHandle, line: impl Into<String>) {
         let ts = Local::now().format("%H:%M:%S");
-        let entry = format!("[{}] {}", ts, line);
+        let entry = format!("[{}] {}", ts, line.into());
         {
-            let mut guard = self.inner.lock().await;
-            if guard.logs.len() >= 300 {
-                guard.logs.pop_front();
+            let mut logs = self.logs.lock().await;
+            if logs.len() >= 400 {
+                logs.pop_front();
             }
-            guard.logs.push_back(entry.clone());
+            logs.push_back(entry.clone());
         }
         let _ = app.emit("vpn-log", entry);
     }
 
-    async fn emit_status(&self, app: &AppHandle) {
-        let status = self.inner.lock().await.status.clone();
-        update_tray_appearance(app, &status);
-        let _ = app.emit("vpn-status", status);
+    pub async fn emit_status(&self, app: &AppHandle) {
+        let st = self.status.lock().await.clone();
+        let connected = st.state == ConnectionState::Connected;
+        crate::update_tray_icon(app, connected);
+        let _ = app.emit("vpn-state", st);
     }
 
-    pub async fn connect(
-        &self,
-        app: AppHandle,
-        server: String,
-        group: String,
-        username: String,
-        password: String,
-        otp: Option<String>,
-        cert_pin: Option<String>,
-    ) -> Result<(), String> {
-        let oc_dir = find_openconnect_dir(&app)?;
-        let oc_exe = oc_dir.join("openconnect.exe");
-        let script_path = oc_dir.join("vpnc-script-win.js");
-        let ca_path = oc_dir.join("ca-bundle.crt");
-
-        if !oc_exe.exists() {
-            return Err(format!(
-                "Не найден openconnect.exe в папке ресурсов: {}",
-                oc_dir.display()
-            ));
-        }
-
-        self.disconnect(app.clone()).await;
-
-        let target_server = if server.starts_with("http://") || server.starts_with("https://") {
-            server.clone()
-        } else {
-            format!("https://{}", server)
-        };
-
-        let current_session = {
-            let mut guard = self.inner.lock().await;
-            guard.session_id += 1;
-            guard.status = VpnStatus {
-                state: "connecting".to_string(),
-                ip: None,
-                server: Some(server.clone()),
-                group: Some(group.clone()),
-                connected_at: None,
-                error: None,
-            };
-            guard.session_id
-        };
-        self.emit_status(&app).await;
-        self.push_log(
-            &app,
-            format!(
-                "Подключение к {} (группа: {}, пользователь: {})...",
-                server, group, username
-            ),
-        )
-        .await;
-
-        let mut std_cmd = std::process::Command::new(&oc_exe);
-        std_cmd.current_dir(&oc_dir);
-        std_cmd.arg("--protocol=anyconnect");
-        std_cmd.arg("--non-inter");
-        std_cmd.arg("--passwd-on-stdin");
-        std_cmd.arg(format!("--user={}", username));
-        if !group.trim().is_empty() {
-            std_cmd.arg(format!("--authgroup={}", group.trim()));
-        }
-        if script_path.exists() {
-            std_cmd.arg(format!("--script={}", strip_verbatim_prefix(&script_path)));
-        }
-        if ca_path.exists() {
-            std_cmd.arg(format!("--cafile={}", strip_verbatim_prefix(&ca_path)));
-        }
-        if let Some(pin) = cert_pin {
-            let pin = pin.trim();
-            if !pin.is_empty() {
-                std_cmd.arg(format!("--servercert={}", pin));
-            }
-        }
-        std_cmd.arg(&target_server);
-        std_cmd.stdin(Stdio::piped());
-        std_cmd.stdout(Stdio::piped());
-        std_cmd.stderr(Stdio::piped());
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            std_cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut cmd = tokio::process::Command::from(std_cmd);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Ошибка запуска openconnect.exe: {}", e))?;
-
-        #[cfg(windows)]
-        let job = JobGuard::attach_child(&child);
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let mut input = format!("{}\n", password);
-            if let Some(code) = otp {
-                let c = code.trim();
-                if !c.is_empty() {
-                    input.push_str(c);
-                    input.push('\n');
-                }
-            }
-            let _ = stdin.write_all(input.as_bytes()).await;
-            let _ = stdin.flush().await;
-            drop(stdin);
-        }
-
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
-        {
-            let mut guard = self.inner.lock().await;
-            guard.child = Some(child);
-            #[cfg(windows)]
-            {
-                guard.job = job;
-            }
-        }
-
-        let ip_re = Regex::new(
-            r"(?i)(?:Connected as|Configured as|IPv4 address)\s+(\d{1,3}(?:\.\d{1,3}){3})",
-        )
-        .unwrap();
-
-        if let Some(out) = stdout {
-            let mgr = self.clone();
-            let app_h = app.clone();
-            let re = ip_re.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(out).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    mgr.handle_output_line(&app_h, current_session, &line, &re)
-                        .await;
-                }
-            });
-        }
-
-        if let Some(err) = stderr {
-            let mgr = self.clone();
-            let app_h = app.clone();
-            let re = ip_re.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(err).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    mgr.handle_output_line(&app_h, current_session, &line, &re)
-                        .await;
-                }
-            });
-        }
-
-        let mgr_wait = self.clone();
-        let app_wait = app.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                let exited = {
-                    let mut guard = mgr_wait.inner.lock().await;
-                    if guard.session_id != current_session {
-                        return;
-                    }
-                    match guard.child.as_mut() {
-                        Some(ch) => match ch.try_wait() {
-                            Ok(Some(code)) => Some(Ok(code)),
-                            Ok(None) => None,
-                            Err(e) => Some(Err(e.to_string())),
-                        },
-                        None => return,
-                    }
-                };
-
-                if let Some(res) = exited {
-                    let msg = match res {
-                        Ok(st) => format!("Процесс OpenConnect завершён ({})", st),
-                        Err(e) => format!("Ошибка ожидания OpenConnect: {}", e),
-                    };
-                    mgr_wait.push_log(&app_wait, msg).await;
-                    {
-                        let mut guard = mgr_wait.inner.lock().await;
-                        if guard.session_id != current_session {
-                            return;
-                        }
-                        guard.child = None;
-                        #[cfg(windows)]
-                        {
-                            guard.job = None;
-                        }
-                        if guard.status.state != "disconnected" {
-                            let existing_err = guard.status.error.clone();
-                            let err_msg = existing_err.unwrap_or_else(|| {
-                                if guard.status.state == "connecting" {
-                                    "Не удалось подключиться. Проверьте логин, пароль или доступность сервера.".to_string()
-                                } else {
-                                    "Соединение разорвано сервером.".to_string()
-                                }
-                            });
-                            guard.status.state = "error".to_string();
-                            guard.status.ip = None;
-                            guard.status.connected_at = None;
-                            guard.status.error = Some(err_msg);
-                        }
-                    }
-                    mgr_wait.emit_status(&app_wait).await;
-                    return;
-                }
-            }
-        });
-
-        Ok(())
+    pub async fn get_logs(&self) -> Vec<String> {
+        self.logs.lock().await.iter().cloned().collect()
     }
 
-    async fn handle_output_line(
-        &self,
-        app: &AppHandle,
-        session_id: u64,
-        line: &str,
-        ip_re: &Regex,
-    ) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        self.push_log(app, trimmed.to_string()).await;
-
-        let lower = trimmed.to_lowercase();
-        let mut changed = false;
-
-        {
-            let mut guard = self.inner.lock().await;
-            if guard.session_id != session_id {
-                return;
-            }
-
-            if let Some(caps) = ip_re.captures(trimmed) {
-                if let Some(m) = caps.get(1) {
-                    guard.status.ip = Some(m.as_str().to_string());
-                    changed = true;
-                }
-            }
-
-            if lower.contains("configured as ")
-                || lower.contains("connected as ")
-                || lower.contains("established dtls connection")
-                || lower.contains("cstp connected")
-            {
-                if guard.status.state != "connected" {
-                    guard.status.state = "connected".to_string();
-                    guard.status.connected_at = Some(Local::now().timestamp());
-                    guard.status.error = None;
-                    changed = true;
-                }
-            } else if lower.contains("login failed")
-                || lower.contains("401 unauthorized")
-                || lower.contains("authentication failed")
-                || lower.contains("failed to obtain webvpn cookie")
-            {
-                guard.status.error = Some("Неверный логин, пароль или код 2FA.".to_string());
-            } else if lower.contains("certificate from vpn server")
-                && lower.contains("failed verification")
-            {
-                guard.status.error = Some(
-                    "Сертификат сервера не прошёл проверку. Укажите pin-sha256 в настройках."
-                        .to_string(),
-                );
-            } else if lower.contains("failed to connect to host")
-                || lower.contains("failed to resolve")
-            {
-                guard.status.error = Some("Сервер недоступен или не отвечает.".to_string());
-            }
-        }
-
-        if changed {
-            self.emit_status(app).await;
-        }
-    }
-
-    pub async fn disconnect(&self, app: AppHandle) {
-        let was_active = {
-            let mut guard = self.inner.lock().await;
-            guard.session_id += 1;
-            let active = guard.child.is_some() || guard.status.state != "disconnected";
-            if let Some(mut child) = guard.child.take() {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-            }
-            #[cfg(windows)]
-            {
-                guard.job = None;
-            }
-            guard.status = VpnStatus::default();
-            active
-        };
-
-        if was_active {
-            self.push_log(&app, "VPN отключён.".to_string()).await;
-        }
-        self.emit_status(&app).await;
+    pub async fn clear_logs(&self) {
+        self.logs.lock().await.clear();
     }
 }
 
-fn strip_verbatim_prefix(p: &PathBuf) -> String {
-    let s = p.to_string_lossy().to_string();
-    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
-}
-
-fn find_openconnect_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let mut candidates = Vec::new();
+pub fn find_openconnect_dir(app: &AppHandle) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(res_dir) = app.path().resource_dir() {
         candidates.push(res_dir.join("resources").join("openconnect"));
         candidates.push(res_dir.join("openconnect"));
+        candidates.push(res_dir);
     }
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            candidates.push(parent.join("resources").join("openconnect"));
-            candidates.push(parent.join("openconnect"));
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("resources").join("openconnect"));
+            candidates.push(dir.join("openconnect"));
         }
     }
-
-    for dir in &candidates {
-        if dir.join("openconnect.exe").exists() {
-            return Ok(dir.clone());
+    for c in candidates {
+        if c.join("openconnect.exe").is_file() {
+            return Some(c);
         }
     }
-
-    Err(format!(
-        "Движок OpenConnect не найден. Проверены пути: {}",
-        candidates
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    ))
+    None
 }
 
-pub fn update_tray_appearance(app: &AppHandle, status: &VpnStatus) {
-    let Some(tray) = app.tray_by_id("main-tray") else {
-        return;
-    };
-    let is_on = status.state == "connected";
-    let icon_bytes = if is_on { TRAY_ON_BYTES } else { TRAY_OFF_BYTES };
-    if let Ok(img) = Image::from_bytes(icon_bytes) {
-        let _ = tray.set_icon(Some(img));
+fn sanitize_domain(d: &str) -> Option<String> {
+    let clean = d.trim().trim_start_matches('.').to_lowercase();
+    if clean.is_empty() || clean.len() > 120 {
+        return None;
     }
-    let tooltip = match status.state.as_str() {
-        "connected" => match &status.ip {
-            Some(ip) => format!("RAMORS VPN — Подключено ({})", ip),
-            None => "RAMORS VPN — Подключено".to_string(),
-        },
-        "connecting" => "RAMORS VPN — Подключение...".to_string(),
-        "error" => "RAMORS VPN — Ошибка подключения".to_string(),
-        _ => "RAMORS VPN — Отключено".to_string(),
+    if clean
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+fn is_valid_ip(s: &str) -> bool {
+    s.trim().parse::<IpAddr>().is_ok()
+}
+
+fn extract_ip_from_line(line: &str) -> Option<String> {
+    for tok in line.split(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == ')') {
+        let t = tok.trim_matches(|c: char| !c.is_ascii_hexdigit() && c != '.' && c != ':');
+        if t.contains('.') {
+            if let Ok(IpAddr::V4(v4)) = t.parse::<IpAddr>() {
+                if !v4.is_unspecified() && !v4.is_loopback() {
+                    return Some(v4.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+pub async fn run_powershell(script: &str) -> Result<String, String> {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd.output().await.map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if out.status.success() {
+        Ok(stdout)
+    } else {
+        Err(if stderr.is_empty() { stdout } else { stderr })
+    }
+}
+
+#[cfg(not(windows))]
+pub async fn run_powershell(_script: &str) -> Result<String, String> {
+    Ok(String::new())
+}
+
+/// Applies Windows NRPT rules for *.ramors.ru + Wintun DNS/Metric priority + DNS flush.
+/// Fixes DNS_PROBE_POSSIBLE caused by Windows SMHNR, high Wintun metric, or Russian locale netsh issues.
+pub async fn apply_windows_dns(dns_ip: &str, domains: &[String]) -> Result<String, String> {
+    if !is_valid_ip(dns_ip) {
+        return Err(format!("Некорректный IP DNS-сервера: {}", dns_ip));
+    }
+
+    let valid_domains: Vec<String> = domains
+        .iter()
+        .filter_map(|d| sanitize_domain(d))
+        .collect();
+    let domains_final = if valid_domains.is_empty() {
+        vec!["ramors.ru".to_string()]
+    } else {
+        valid_domains
     };
-    let _ = tray.set_tooltip(Some(&tooltip));
+
+    let ns_list = domains_final
+        .iter()
+        .map(|d| format!("'.{}'", d))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let ps = format!(
+        r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$dns = '{dns}'
+$out = @()
+
+# 1. Remove any stale RAMORS_VPN NRPT rules
+Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq 'RAMORS_VPN' }} | Remove-DnsClientNrptRule -Force
+
+# 2. Configure Wintun / OpenConnect adapter DNS and low metric (high priority)
+$ad = Get-NetAdapter | Where-Object {{ ($_.InterfaceDescription -match 'Wintun|OpenConnect|TAP-Windows' -or $_.Name -match 'Wintun|OpenConnect') -and $_.Status -eq 'Up' }} | Select-Object -First 1
+if ($ad) {{
+    Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses @($dns)
+    Set-NetIPInterface -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -InterfaceMetric 5
+    Set-DnsClient -InterfaceIndex $ad.ifIndex -ConnectionSpecificSuffix 'ramors.ru' -RegisterThisConnectionsAddress $false
+    $out += "Adapter=$($ad.Name) [idx=$($ad.ifIndex)] DNS=$dns Metric=5"
+}} else {{
+    $out += "Adapter=NotFound(NRPT-only)"
+}}
+
+# 3. Add Windows NRPT rules so *.ramors.ru ALWAYS resolves through VPN DNS
+foreach ($ns in @({ns_list})) {{
+    Add-DnsClientNrptRule -Namespace $ns -NameServers $dns -Comment 'RAMORS_VPN' | Out-Null
+    $out += "NRPT=$ns->$dns"
+}}
+
+# 4. Flush Windows DNS cache
+Clear-DnsClientCache
+ipconfig /flushdns | Out-Null
+Write-Output ($out -join ' | ')
+"#,
+        dns = dns_ip.trim(),
+        ns_list = ns_list
+    );
+
+    run_powershell(&ps).await
+}
+
+/// Removes all RAMORS_VPN NRPT rules and flushes DNS cache cleanly on disconnect/exit.
+pub async fn cleanup_windows_dns() {
+    let ps = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'RAMORS_VPN' } | Remove-DnsClientNrptRule -Force
+Clear-DnsClientCache
+ipconfig /flushdns | Out-Null
+"#;
+    let _ = run_powershell(ps).await;
+}
+
+/// Synchronous cleanup for process exit hooks.
+pub fn cleanup_windows_dns_sync() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let ps = "Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq 'RAMORS_VPN' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; Clear-DnsClientCache -ErrorAction SilentlyContinue";
+        let _ = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                ps,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+}
+
+pub async fn run_dns_diagnostics(dns_ip: &str, test_host: &str) -> DnsDiagResult {
+    let clean_dns = if is_valid_ip(dns_ip) {
+        dns_ip.trim().to_string()
+    } else {
+        "192.168.31.55".to_string()
+    };
+    let clean_host = sanitize_domain(test_host).unwrap_or_else(|| "desk.ramors.ru".to_string());
+
+    let ps = format!(
+        r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$dns = '{dns}'
+$hostName = '{host}'
+$res = @{{
+  adapter_ok = $false; adapter_info = 'Wintun адаптер не найден'
+  nrpt_ok = $false; nrpt_info = 'Правила NRPT не активны'
+  direct_dns_ok = $false; direct_dns_info = 'Нет ответа от DNS сервера'
+  system_dns_ok = $false; system_dns_info = 'Системный резолвер не нашёл домен'
+  desk_tcp_ok = $false; desk_tcp_info = 'Нет TCP-соединения с доской'
+  dns_server = $dns
+}}
+
+$ad = Get-NetAdapter | Where-Object {{ ($_.InterfaceDescription -match 'Wintun|OpenConnect|TAP-Windows' -or $_.Name -match 'Wintun|OpenConnect') -and $_.Status -eq 'Up' }} | Select-Object -First 1
+if ($ad) {{
+  $ip = (Get-NetIPAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 | Select-Object -First 1).IPAddress
+  $res.adapter_ok = $true
+  $res.adapter_info = "$($ad.Name) · IP: $ip"
+}}
+
+$rules = @(Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq 'RAMORS_VPN' }})
+if ($rules.Count -gt 0) {{
+  $desc = ($rules | ForEach-Object {{ "$($_.Namespace) -> $($_.NameServers -join ',')" }}) -join '; '
+  $res.nrpt_ok = $true
+  $res.nrpt_info = $desc
+}}
+
+$direct = Resolve-DnsName -Name $hostName -Server $dns -Type A -DnsOnly -QuickTimeout
+$dIp = ($direct | Where-Object {{ $_.QueryType -eq 'A' }} | Select-Object -First 1).IPAddress
+if ($dIp) {{
+  $res.direct_dns_ok = $true
+  $res.direct_dns_info = "$hostName -> $dIp (через $dns)"
+}} else {{
+  $res.direct_dns_info = "Сервер $dns не ответил по UDP/53 (проверьте dnsmasq и маршруты группы)"
+}}
+
+$sys = Resolve-DnsName -Name $hostName -Type A -QuickTimeout
+$sIp = ($sys | Where-Object {{ $_.QueryType -eq 'A' }} | Select-Object -First 1).IPAddress
+if ($sIp) {{
+  $res.system_dns_ok = $true
+  $res.system_dns_info = "$hostName -> $sIp (Windows DNS)"
+}}
+
+$targetIp = if ($sIp) {{ $sIp }} elseif ($dIp) {{ $dIp }} else {{ $null }}
+if ($targetIp) {{
+  $tcp = Test-NetConnection -ComputerName $targetIp -Port 80 -WarningAction SilentlyContinue
+  if ($tcp.TcpTestSucceeded) {{
+    $res.desk_tcp_ok = $true
+    $res.desk_tcp_info = "Порт 80 на $targetIp доступен"
+  }} else {{
+    $res.desk_tcp_info = "Порт 80 на $targetIp не отвечает"
+  }}
+}}
+
+$res | ConvertTo-Json -Compress
+"#,
+        dns = clean_dns,
+        host = clean_host
+    );
+
+    match run_powershell(&ps).await {
+        Ok(raw) => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                return DnsDiagResult {
+                    adapter_ok: v["adapter_ok"].as_bool().unwrap_or(false),
+                    adapter_info: v["adapter_info"].as_str().unwrap_or("—").to_string(),
+                    nrpt_ok: v["nrpt_ok"].as_bool().unwrap_or(false),
+                    nrpt_info: v["nrpt_info"].as_str().unwrap_or("—").to_string(),
+                    direct_dns_ok: v["direct_dns_ok"].as_bool().unwrap_or(false),
+                    direct_dns_info: v["direct_dns_info"].as_str().unwrap_or("—").to_string(),
+                    system_dns_ok: v["system_dns_ok"].as_bool().unwrap_or(false),
+                    system_dns_info: v["system_dns_info"].as_str().unwrap_or("—").to_string(),
+                    desk_tcp_ok: v["desk_tcp_ok"].as_bool().unwrap_or(false),
+                    desk_tcp_info: v["desk_tcp_info"].as_str().unwrap_or("—").to_string(),
+                    dns_server: clean_dns,
+                };
+            }
+            DnsDiagResult {
+                adapter_ok: false,
+                adapter_info: "Ошибка разбора диагностики".to_string(),
+                nrpt_ok: false,
+                nrpt_info: raw,
+                direct_dns_ok: false,
+                direct_dns_info: "—".to_string(),
+                system_dns_ok: false,
+                system_dns_info: "—".to_string(),
+                desk_tcp_ok: false,
+                desk_tcp_info: "—".to_string(),
+                dns_server: clean_dns,
+            }
+        }
+        Err(e) => DnsDiagResult {
+            adapter_ok: false,
+            adapter_info: format!("Ошибка PowerShell: {}", e),
+            nrpt_ok: false,
+            nrpt_info: "—".to_string(),
+            direct_dns_ok: false,
+            direct_dns_info: "—".to_string(),
+            system_dns_ok: false,
+            system_dns_info: "—".to_string(),
+            desk_tcp_ok: false,
+            desk_tcp_info: "—".to_string(),
+            dns_server: clean_dns,
+        },
+    }
+}
+
+pub async fn start_vpn(
+    mgr: Arc<VpnManager>,
+    app: AppHandle,
+    server: String,
+    group: String,
+    username: String,
+    password: String,
+    otp: Option<String>,
+    dns_server: String,
+    dns_domains: Vec<String>,
+) -> Result<(), String> {
+    // Stop any previous session cleanly
+    stop_vpn(mgr.clone(), app.clone()).await;
+
+    let oc_dir = find_openconnect_dir(&app).ok_or_else(|| {
+        "Не найден openconnect.exe в папке ресурсов приложения. Переустановите RAMORS VPN."
+            .to_string()
+    })?;
+    let oc_exe = oc_dir.join("openconnect.exe");
+
+    {
+        let mut doms = mgr.dns_domains.lock().await;
+        *doms = dns_domains.clone();
+    }
+
+    {
+        let mut st = mgr.status.lock().await;
+        st.state = ConnectionState::Connecting;
+        st.server = server.clone();
+        st.group = group.clone();
+        st.username = username.clone();
+        st.vpn_ip.clear();
+        st.tunnel = "OpenConnect · Wintun".to_string();
+        st.dns_server = dns_server.clone();
+        st.dns_applied = false;
+        st.connected_at = None;
+        st.last_error.clear();
+    }
+    mgr.emit_status(&app).await;
+    mgr.push_log(
+        &app,
+        format!(
+            "Подключение к {} (группа: {}, пользователь: {})...",
+            server, group, username
+        ),
+    )
+    .await;
+
+    let mut cmd = Command::new(&oc_exe);
+    // CRITICAL FIX: Set working directory to oc_dir and use RELATIVE filenames!
+    // Prevents Windows cscript failure when installed in "C:\Program Files\RAMORS VPN\..."
+    cmd.current_dir(&oc_dir)
+        .arg("--protocol=anyconnect")
+        .arg(format!("--user={}", username))
+        .arg(format!("--authgroup={}", group))
+        .arg("--passwd-on-stdin")
+        .arg("--reconnect-timeout=30");
+
+    if oc_dir.join("vpnc-script-win.js").is_file() {
+        cmd.arg("--script=vpnc-script-win.js");
+    }
+    if oc_dir.join("ca-bundle.crt").is_file() {
+        cmd.arg("--cafile=ca-bundle.crt");
+    }
+
+    cmd.arg(&server)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить openconnect.exe: {}", e))?;
+
+    #[cfg(windows)]
+    if let (Some(job), Some(pid)) = (&mgr.job, child.id()) {
+        job.assign_pid(pid);
+    }
+
+    // Feed password (and optional 2FA OTP) via stdin
+    if let Some(mut stdin) = child.stdin.take() {
+        let payload = match otp.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(code) => format!("{}\n{}\n", password, code),
+            None => format!("{}\n", password),
+        };
+        let _ = stdin.write_all(payload.as_bytes()).await;
+        let _ = stdin.flush().await;
+    }
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    {
+        let mut slot = mgr.child.lock().await;
+        *slot = Some(child);
+    }
+
+    // Channel to unify stdout + stderr log parsing
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    if let Some(out) = stdout {
+        let tx_out = tx.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(out).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let _ = tx_out.send(line);
+            }
+        });
+    }
+
+    if let Some(err) = stderr {
+        let tx_err = tx.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(err).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let _ = tx_err.send(line);
+            }
+        });
+    }
+    drop(tx);
+
+    let mgr_task = mgr.clone();
+    let app_task = app.clone();
+    let fallback_dns = dns_server.clone();
+    let domains_task = dns_domains.clone();
+
+    tokio::spawn(async move {
+        let mut detected_dns: Option<String> = None;
+        let mut dns_hook_spawned = false;
+
+        while let Some(line) = rx.recv().await {
+            let trimmed = line.trim().to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            mgr_task.push_log(&app_task, trimmed.clone()).await;
+            let lower = trimmed.to_lowercase();
+
+            // Capture server-pushed DNS IP if OpenConnect prints it
+            if lower.contains("x-cstp-dns") || lower.contains("got dns") || lower.contains("dns server") {
+                if let Some(ip) = extract_ip_from_line(&trimmed) {
+                    detected_dns = Some(ip);
+                }
+            }
+
+            // Detect assigned VPN IP
+            if lower.contains("connected as") || lower.contains("configured as") {
+                if let Some(ip) = extract_ip_from_line(&trimmed) {
+                    let mut st = mgr_task.status.lock().await;
+                    st.vpn_ip = ip;
+                }
+            }
+
+            // Detect DTLS upgrade
+            if lower.contains("established dtls") || lower.contains("dtls connected") {
+                {
+                    let mut st = mgr_task.status.lock().await;
+                    st.tunnel = "DTLS · Wintun".to_string();
+                }
+                mgr_task.emit_status(&app_task).await;
+            }
+
+            // Detect successful tunnel connection
+            if lower.contains("cstp connected") || lower.contains("configured as") || lower.contains("connected as") {
+                let mut became_connected = false;
+                {
+                    let mut st = mgr_task.status.lock().await;
+                    if st.state != ConnectionState::Connected {
+                        st.state = ConnectionState::Connected;
+                        st.connected_at = Some(chrono::Utc::now().timestamp());
+                        if st.tunnel == "OpenConnect · Wintun" {
+                            st.tunnel = "TLS · Wintun".to_string();
+                        }
+                        became_connected = true;
+                    }
+                }
+                if became_connected {
+                    mgr_task.emit_status(&app_task).await;
+                }
+
+                if !dns_hook_spawned {
+                    dns_hook_spawned = true;
+                    let target_dns = detected_dns
+                        .clone()
+                        .filter(|ip| is_valid_ip(ip))
+                        .unwrap_or_else(|| fallback_dns.clone());
+                    let m2 = mgr_task.clone();
+                    let a2 = app_task.clone();
+                    let doms2 = domains_task.clone();
+                    tokio::spawn(async move {
+                        // Give Wintun + vpnc-script-win.js a moment to bind IP, retry once if adapter is still initializing
+                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                        let mut applied_msg = apply_windows_dns(&target_dns, &doms2).await;
+                        if let Ok(ref txt) = applied_msg {
+                            if txt.contains("NotFound") {
+                                tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+                                applied_msg = apply_windows_dns(&target_dns, &doms2).await;
+                            }
+                        }
+                        match applied_msg {
+                            Ok(info) => {
+                                {
+                                    let mut st = m2.status.lock().await;
+                                    st.dns_server = target_dns.clone();
+                                    st.dns_applied = true;
+                                }
+                                m2.push_log(&a2, format!("DNS/NRPT применён: {}", info)).await;
+                                m2.emit_status(&a2).await;
+                            }
+                            Err(e) => {
+                                m2.push_log(&a2, format!("Предупреждение DNS/NRPT: {}", e))
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            }
+
+            // Detect auth or certificate errors
+            if lower.contains("login failed")
+                || lower.contains("authentication failed")
+                || lower.contains("failed to obtain webvpn cookie")
+                || lower.contains("certificate validation failed")
+            {
+                let mut st = mgr_task.status.lock().await;
+                st.last_error = trimmed.clone();
+            }
+        }
+
+        // Wait for child process exit
+        let exit_code = {
+            let mut slot = mgr_task.child.lock().await;
+            if let Some(mut c) = slot.take() {
+                c.wait().await.ok().and_then(|s| s.code())
+            } else {
+                None
+            }
+        };
+
+        // Always clean up NRPT rules when OpenConnect exits
+        cleanup_windows_dns().await;
+
+        {
+            let mut st = mgr_task.status.lock().await;
+            let was_manual_stop = st.state == ConnectionState::Disconnecting
+                || st.state == ConnectionState::Disconnected;
+            if !was_manual_stop && (!st.last_error.is_empty() || exit_code.unwrap_or(0) != 0) {
+                st.state = ConnectionState::Error;
+                if st.last_error.is_empty() {
+                    st.last_error = format!(
+                        "Соединение прервано (код {}). Проверьте логин, пароль и журнал.",
+                        exit_code.unwrap_or(-1)
+                    );
+                }
+            } else {
+                st.state = ConnectionState::Disconnected;
+                st.last_error.clear();
+            }
+            st.vpn_ip.clear();
+            st.dns_applied = false;
+            st.connected_at = None;
+        }
+        mgr_task
+            .push_log(&app_task, "Туннель закрыт, правила DNS/NRPT очищены.")
+            .await;
+        mgr_task.emit_status(&app_task).await;
+    });
+
+    Ok(())
+}
+
+pub async fn stop_vpn(mgr: Arc<VpnManager>, app: AppHandle) {
+    {
+        let mut st = mgr.status.lock().await;
+        if st.state == ConnectionState::Disconnected {
+            return;
+        }
+        st.state = ConnectionState::Disconnecting;
+    }
+    mgr.emit_status(&app).await;
+
+    let child_opt = {
+        let mut slot = mgr.child.lock().await;
+        slot.take()
+    };
+
+    if let Some(mut c) = child_opt {
+        let _ = c.kill().await;
+        let _ = c.wait().await;
+    }
+
+    cleanup_windows_dns().await;
+
+    {
+        let mut st = mgr.status.lock().await;
+        st.state = ConnectionState::Disconnected;
+        st.vpn_ip.clear();
+        st.dns_applied = false;
+        st.connected_at = None;
+        st.last_error.clear();
+    }
+    mgr.emit_status(&app).await;
 }
