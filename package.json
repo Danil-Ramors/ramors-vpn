@@ -1,12 +1,12 @@
 {
-  "name": "ramors-vpn",
-  "version": "1.0.0",
-  "private": true,
-  "description": "RAMORS VPN Desktop Client",
-  "scripts": {
-    "tauri": "tauri"
-  },
-  "devDependencies": {
-    "@tauri-apps/cli": "^2.2.0"
-  }
+    "name":  "ramors-vpn",
+    "private":  true,
+    "description":  "RAMORS VPN Desktop Client",
+    "scripts":  {
+                    "tauri":  "tauri"
+                },
+    "devDependencies":  {
+                            "@tauri-apps/cli":  "^2.2.0"
+                        },
+    "version":  "1.1.0"
 }
