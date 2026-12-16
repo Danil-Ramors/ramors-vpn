@@ -56,7 +56,7 @@
                },
     "plugins":  {
                     "updater":  {
-                                    "pubkey":  "",
+                                    "pubkey":  "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDYxQTg4MDcyOUU4NDI4ODQKUldTRUtJU2Vjb0NvWWRna24weFRzZGZNUm9ZZ1BjQXZQOWZyUU1ZcElwNVBwekVmMm9nUFN6ZG0K",
                                     "endpoints":  [
                                                       "https://github.com/Danil-Ramors/ramors-vpn/releases/latest/download/latest.json"
                                                   ],
