@@ -10,8 +10,8 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, State, WindowEvent};
 use tokio::sync::Mutex;
 use vpn::{
-    apply_windows_dns, cleanup_windows_dns_sync, run_dns_diagnostics, start_vpn, stop_vpn,
-    DnsDiagResult, VpnManager, VpnStatus,
+    apply_windows_dns, repair_network as vpn_repair_network, run_dns_diagnostics, start_vpn,
+    startup_cleanup, stop_vpn, DnsDiagResult, VpnManager, VpnStatus,
 };
 
 const KEYRING_SERVICE: &str = "RAMORS_VPN_Windows";
@@ -224,6 +224,14 @@ async fn diagnose_dns(
     Ok(run_dns_diagnostics(&dns_ip, &test_host).await)
 }
 
+/// "Fix network" button: removes stale routes / tunnel IP / NRPT rules left by a
+/// crashed or force-killed session (replaces the manual `route delete ...` in PowerShell).
+#[tauri::command]
+async fn repair_network(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    let server = state.remote_config.lock().await.config.server.clone();
+    vpn_repair_network(&state.vpn, &app, &server).await
+}
+
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let clean = url.trim();
@@ -283,9 +291,6 @@ async fn install_app_update(app: AppHandle) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Clean any leftover NRPT rules from a previous abnormal exit
-    cleanup_windows_dns_sync();
-
     let vpn_mgr = Arc::new(VpnManager::new());
 
     tauri::Builder::default()
@@ -305,6 +310,13 @@ pub fn run() {
             }),
         })
         .setup(|app| {
+            // Clean leftovers (NRPT rules, stale routes) of a previous abnormal exit,
+            // serialised with connect/disconnect so it can never hit a live session.
+            let startup_mgr = app.state::<AppState>().vpn.clone();
+            tauri::async_runtime::spawn(async move {
+                startup_cleanup(startup_mgr).await;
+            });
+
             let show_i = MenuItem::with_id(app, "show", "Открыть RAMORS VPN", true, None::<&str>)?;
             let disc_i = MenuItem::with_id(app, "disconnect", "Отключить VPN", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
@@ -339,7 +351,6 @@ pub fn run() {
                         let mgr = state.vpn.clone();
                         tauri::async_runtime::spawn(async move {
                             stop_vpn(mgr, app_c.clone()).await;
-                            cleanup_windows_dns_sync();
                             app_c.exit(0);
                         });
                     }
@@ -371,7 +382,15 @@ pub fn run() {
                     let _ = window.hide();
                     api.prevent_close();
                 } else {
-                    cleanup_windows_dns_sync();
+                    // Shut the tunnel down gracefully first; otherwise the process exit
+                    // would kill openconnect.exe (job object) and leave stale routes.
+                    api.prevent_close();
+                    let app_c = window.app_handle().clone();
+                    let mgr = app_c.state::<AppState>().vpn.clone();
+                    tauri::async_runtime::spawn(async move {
+                        stop_vpn(mgr, app_c.clone()).await;
+                        app_c.exit(0);
+                    });
                 }
             }
         })
@@ -387,6 +406,7 @@ pub fn run() {
             clear_logs,
             reapply_dns,
             diagnose_dns,
+            repair_network,
             open_external_url,
             check_app_update,
             install_app_update

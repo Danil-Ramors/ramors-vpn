@@ -1,0 +1,290 @@
+//! Windows networking glue: PowerShell runner, DNS/NRPT, stale-state cleanup, diagnostics.
+//! No Tauri dependency on purpose, so it can be type-checked on its own.
+
+use super::parse::{is_valid_ip, sanitize_domain};
+use serde::Serialize;
+use std::time::Duration;
+
+#[cfg(windows)]
+use std::process::Stdio;
+#[cfg(windows)]
+use tokio::process::Command;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DnsDiagResult {
+    pub adapter_ok: bool,
+    pub adapter_info: String,
+    pub nrpt_ok: bool,
+    pub nrpt_info: String,
+    pub direct_dns_ok: bool,
+    pub direct_dns_info: String,
+    pub system_dns_ok: bool,
+    pub system_dns_info: String,
+    pub desk_tcp_ok: bool,
+    pub desk_tcp_info: String,
+    pub dns_server: String,
+}
+
+/// Runs a PowerShell script (hidden window) and returns trimmed stdout.
+/// The process is killed if the future is dropped (e.g. on timeout).
+#[cfg(windows)]
+pub async fn run_powershell(script: &str) -> Result<String, String> {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true)
+    .creation_flags(super::win::CREATE_NO_WINDOW);
+
+    let out = cmd.output().await.map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if out.status.success() {
+        Ok(stdout)
+    } else {
+        Err(if stderr.is_empty() { stdout } else { stderr })
+    }
+}
+
+#[cfg(not(windows))]
+pub async fn run_powershell(_script: &str) -> Result<String, String> {
+    Ok(String::new())
+}
+
+/// Applies Windows NRPT rules for *.ramors.ru + Wintun DNS/Metric priority + DNS flush.
+/// Fixes DNS_PROBE_POSSIBLE caused by Windows SMHNR, high Wintun metric, or Russian locale netsh issues.
+pub async fn apply_windows_dns(dns_ip: &str, domains: &[String]) -> Result<String, String> {
+    if !is_valid_ip(dns_ip) {
+        return Err(format!("Некорректный IP DNS-сервера: {}", dns_ip));
+    }
+
+    let valid_domains: Vec<String> = domains
+        .iter()
+        .filter_map(|d| sanitize_domain(d))
+        .collect();
+    let domains_final = if valid_domains.is_empty() {
+        vec!["ramors.ru".to_string()]
+    } else {
+        valid_domains
+    };
+
+    let ns_list = domains_final
+        .iter()
+        .map(|d| format!("'.{}'", d))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let ps = format!(
+        r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$dns = '{dns}'
+$out = @()
+
+# 1. Remove any stale RAMORS_VPN NRPT rules
+Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq 'RAMORS_VPN' }} | Remove-DnsClientNrptRule -Force
+
+# 2. Configure Wintun / OpenConnect adapter DNS and low metric (high priority)
+$ad = Get-NetAdapter | Where-Object {{ ($_.InterfaceDescription -match 'Wintun|OpenConnect|TAP-Windows' -or $_.Name -match 'Wintun|OpenConnect') -and $_.Status -eq 'Up' }} | Select-Object -First 1
+if ($ad) {{
+    Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses @($dns)
+    Set-NetIPInterface -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -InterfaceMetric 5
+    Set-DnsClient -InterfaceIndex $ad.ifIndex -ConnectionSpecificSuffix 'ramors.ru' -RegisterThisConnectionsAddress $false
+    $out += "Adapter=$($ad.Name) [idx=$($ad.ifIndex)] DNS=$dns Metric=5"
+}} else {{
+    $out += "Adapter=NotFound(NRPT-only)"
+}}
+
+# 3. Add Windows NRPT rules so *.ramors.ru ALWAYS resolves through VPN DNS
+foreach ($ns in @({ns_list})) {{
+    Add-DnsClientNrptRule -Namespace $ns -NameServers $dns -Comment 'RAMORS_VPN' | Out-Null
+    $out += "NRPT=$ns->$dns"
+}}
+
+# 4. Flush Windows DNS cache
+Clear-DnsClientCache
+ipconfig /flushdns | Out-Null
+Write-Output ($out -join ' | ')
+"#,
+        dns = dns_ip.trim(),
+        ns_list = ns_list
+    );
+
+    run_powershell(&ps).await
+}
+
+/// Script that undoes everything a previous (possibly crashed / force-killed)
+/// session may have left behind. `__HOST__` is replaced with the VPN server
+/// host name (already validated) or an empty string.
+const CLEANUP_SCRIPT: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+
+# 1. NRPT rules + DNS cache
+Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'RAMORS_VPN' } | Remove-DnsClientNrptRule -Force
+
+# 2. Routes / addresses left on the OpenConnect (Wintun) adapter.
+#    Only touches adapters named OpenConnect*, or Wintun adapters that are not Up,
+#    so other tunnels (Tailscale, WireGuard...) that are running stay untouched.
+$stale = @(Get-NetAdapter -IncludeHidden | Where-Object {
+    $_.Name -match 'OpenConnect' -or
+    ($_.InterfaceDescription -match 'Wintun' -and $_.Status -ne 'Up')
+})
+foreach ($a in $stale) {
+    Get-NetRoute -InterfaceIndex $a.ifIndex -AddressFamily IPv4 |
+        Where-Object { $_.DestinationPrefix -notmatch '^(224\.|255\.255\.255\.255)' } |
+        Remove-NetRoute -Confirm:$false
+    Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 |
+        Remove-NetIPAddress -Confirm:$false
+}
+
+# 3. Host route to the VPN server that vpnc-script adds via the physical gateway.
+#    If it is left behind and the network changes (other Wi-Fi), reconnecting fails.
+$h = '__HOST__'
+if ($h) {
+    $ips = @()
+    try {
+        $ips = [System.Net.Dns]::GetHostAddresses($h) |
+            Where-Object { $_.AddressFamily -eq 'InterNetwork' } |
+            ForEach-Object { $_.IPAddressToString }
+    } catch {}
+    foreach ($ip in $ips) {
+        Get-NetRoute -DestinationPrefix "$ip/32" -AddressFamily IPv4 | Remove-NetRoute -Confirm:$false
+    }
+}
+
+Clear-DnsClientCache
+ipconfig /flushdns | Out-Null
+"#;
+
+/// Removes NRPT rules, stale routes/addresses on the tunnel adapter and the
+/// stale host route to the VPN server. Safe to call when nothing is connected.
+/// Never fails: problems are swallowed (best-effort) and bounded by a timeout.
+pub async fn cleanup_network(server_host: Option<&str>) {
+    let host = server_host
+        .and_then(super::parse::server_host)
+        .unwrap_or_default();
+    let script = CLEANUP_SCRIPT.replace("__HOST__", &host);
+    let _ = tokio::time::timeout(Duration::from_secs(25), run_powershell(&script)).await;
+}
+
+pub async fn run_dns_diagnostics(dns_ip: &str, test_host: &str) -> DnsDiagResult {
+    let clean_dns = if is_valid_ip(dns_ip) {
+        dns_ip.trim().to_string()
+    } else {
+        "192.168.31.55".to_string()
+    };
+    let clean_host = sanitize_domain(test_host).unwrap_or_else(|| "desk.ramors.ru".to_string());
+
+    let ps = format!(
+        r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$dns = '{dns}'
+$hostName = '{host}'
+$res = @{{
+  adapter_ok = $false; adapter_info = 'Wintun адаптер не найден'
+  nrpt_ok = $false; nrpt_info = 'Правила NRPT не активны'
+  direct_dns_ok = $false; direct_dns_info = 'Нет ответа от DNS сервера'
+  system_dns_ok = $false; system_dns_info = 'Системный резолвер не нашёл домен'
+  desk_tcp_ok = $false; desk_tcp_info = 'Нет TCP-соединения с доской'
+  dns_server = $dns
+}}
+
+$ad = Get-NetAdapter | Where-Object {{ ($_.InterfaceDescription -match 'Wintun|OpenConnect|TAP-Windows' -or $_.Name -match 'Wintun|OpenConnect') -and $_.Status -eq 'Up' }} | Select-Object -First 1
+if ($ad) {{
+  $ip = (Get-NetIPAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 | Select-Object -First 1).IPAddress
+  $res.adapter_ok = $true
+  $res.adapter_info = "$($ad.Name) · IP: $ip"
+}}
+
+$rules = @(Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq 'RAMORS_VPN' }})
+if ($rules.Count -gt 0) {{
+  $desc = ($rules | ForEach-Object {{ "$($_.Namespace) -> $($_.NameServers -join ',')" }}) -join '; '
+  $res.nrpt_ok = $true
+  $res.nrpt_info = $desc
+}}
+
+$direct = Resolve-DnsName -Name $hostName -Server $dns -Type A -DnsOnly -QuickTimeout
+$dIp = ($direct | Where-Object {{ $_.QueryType -eq 'A' }} | Select-Object -First 1).IPAddress
+if ($dIp) {{
+  $res.direct_dns_ok = $true
+  $res.direct_dns_info = "$hostName -> $dIp (через $dns)"
+}} else {{
+  $res.direct_dns_info = "Сервер $dns не ответил по UDP/53 (проверьте dnsmasq и маршруты группы)"
+}}
+
+$sys = Resolve-DnsName -Name $hostName -Type A -QuickTimeout
+$sIp = ($sys | Where-Object {{ $_.QueryType -eq 'A' }} | Select-Object -First 1).IPAddress
+if ($sIp) {{
+  $res.system_dns_ok = $true
+  $res.system_dns_info = "$hostName -> $sIp (Windows DNS)"
+}}
+
+$targetIp = if ($sIp) {{ $sIp }} elseif ($dIp) {{ $dIp }} else {{ $null }}
+if ($targetIp) {{
+  $tcp = Test-NetConnection -ComputerName $targetIp -Port 80 -WarningAction SilentlyContinue
+  if ($tcp.TcpTestSucceeded) {{
+    $res.desk_tcp_ok = $true
+    $res.desk_tcp_info = "Порт 80 на $targetIp доступен"
+  }} else {{
+    $res.desk_tcp_info = "Порт 80 на $targetIp не отвечает"
+  }}
+}}
+
+$res | ConvertTo-Json -Compress
+"#,
+        dns = clean_dns,
+        host = clean_host
+    );
+
+    match run_powershell(&ps).await {
+        Ok(raw) => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                return DnsDiagResult {
+                    adapter_ok: v["adapter_ok"].as_bool().unwrap_or(false),
+                    adapter_info: v["adapter_info"].as_str().unwrap_or("—").to_string(),
+                    nrpt_ok: v["nrpt_ok"].as_bool().unwrap_or(false),
+                    nrpt_info: v["nrpt_info"].as_str().unwrap_or("—").to_string(),
+                    direct_dns_ok: v["direct_dns_ok"].as_bool().unwrap_or(false),
+                    direct_dns_info: v["direct_dns_info"].as_str().unwrap_or("—").to_string(),
+                    system_dns_ok: v["system_dns_ok"].as_bool().unwrap_or(false),
+                    system_dns_info: v["system_dns_info"].as_str().unwrap_or("—").to_string(),
+                    desk_tcp_ok: v["desk_tcp_ok"].as_bool().unwrap_or(false),
+                    desk_tcp_info: v["desk_tcp_info"].as_str().unwrap_or("—").to_string(),
+                    dns_server: clean_dns,
+                };
+            }
+            DnsDiagResult {
+                adapter_ok: false,
+                adapter_info: "Ошибка разбора диагностики".to_string(),
+                nrpt_ok: false,
+                nrpt_info: raw,
+                direct_dns_ok: false,
+                direct_dns_info: "—".to_string(),
+                system_dns_ok: false,
+                system_dns_info: "—".to_string(),
+                desk_tcp_ok: false,
+                desk_tcp_info: "—".to_string(),
+                dns_server: clean_dns,
+            }
+        }
+        Err(e) => DnsDiagResult {
+            adapter_ok: false,
+            adapter_info: format!("Ошибка PowerShell: {}", e),
+            nrpt_ok: false,
+            nrpt_info: "—".to_string(),
+            direct_dns_ok: false,
+            direct_dns_info: "—".to_string(),
+            system_dns_ok: false,
+            system_dns_info: "—".to_string(),
+            desk_tcp_ok: false,
+            desk_tcp_info: "—".to_string(),
+            dns_server: clean_dns,
+        },
+    }
+}

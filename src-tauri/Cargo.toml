@@ -24,8 +24,12 @@ keyring = "2"
 chrono = "0.4"
 
 [target.'cfg(windows)'.dependencies]
+# Win32_Security is REQUIRED for CreateJobObjectW/A (they take SECURITY_ATTRIBUTES);
+# without it `use windows_sys::...::JobObjects::CreateJobObject*` fails with E0432.
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Console",
   "Win32_System_JobObjects",
   "Win32_System_Threading"
 ] }

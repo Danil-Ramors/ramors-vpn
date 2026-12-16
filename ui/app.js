@@ -296,6 +296,20 @@ async function reapplyDnsNow() {
   }
 }
 
+async function repairNetworkNow() {
+  const btn = $("#btn-repair-net");
+  btn.disabled = true;
+  try {
+    const msg = await invoke("repair_network");
+    showToast("Сеть очищена — можно подключаться заново");
+    appendLogLine(`[UI] ${msg}`);
+  } catch (e) {
+    showToast(String(e), true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function checkUpdates(silent = true) {
   try {
     const upd = await invoke("check_app_update");
@@ -361,6 +375,7 @@ async function boot() {
   // Quick & Diagnostic actions
   $("#btn-quick-dns").addEventListener("click", reapplyDnsNow);
   $("#btn-reapply-dns").addEventListener("click", reapplyDnsNow);
+  $("#btn-repair-net").addEventListener("click", repairNetworkNow);
   $("#btn-quick-diag").addEventListener("click", () => {
     switchTab("diag");
     runDiagnostics();
