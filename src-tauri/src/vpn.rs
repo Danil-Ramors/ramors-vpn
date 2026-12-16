@@ -84,11 +84,11 @@ impl JobGuard {
     pub fn new() -> Option<Self> {
         use std::mem::{size_of, zeroed};
         use windows_sys::Win32::System::JobObjects::{
-            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            CreateJobObjectA, JobObjectExtendedLimitInformation, SetInformationJobObject,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         };
         unsafe {
-            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            let h = CreateJobObjectA(std::ptr::null(), std::ptr::null());
             if h.is_null() {
                 return None;
             }
