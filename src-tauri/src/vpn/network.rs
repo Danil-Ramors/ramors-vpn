@@ -91,7 +91,12 @@ $out = @()
 Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq 'RAMORS_VPN' }} | Remove-DnsClientNrptRule -Force
 
 # 2. Configure Wintun / OpenConnect adapter DNS and low metric (high priority)
-$ad = Get-NetAdapter | Where-Object {{ ($_.InterfaceDescription -match 'Wintun|OpenConnect|TAP-Windows' -or $_.Name -match 'Wintun|OpenConnect') -and $_.Status -eq 'Up' }} | Select-Object -First 1
+$Error.Clear()
+$ad = $null
+for ($i = 0; $i -lt 20 -and -not $ad; $i++) {{
+    $ad = Get-NetAdapter | Where-Object {{ ($_.InterfaceDescription -match 'Wintun|OpenConnect|TAP-Windows' -or $_.Name -match 'Wintun|OpenConnect') -and $_.Status -eq 'Up' }} | Select-Object -First 1
+    if (-not $ad) {{ Start-Sleep -Milliseconds 750 }}
+}}
 if ($ad) {{
     Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses @($dns)
     Set-NetIPInterface -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -InterfaceMetric 5
@@ -110,6 +115,17 @@ foreach ($ns in @({ns_list})) {{
 # 4. Flush Windows DNS cache
 Clear-DnsClientCache
 ipconfig /flushdns | Out-Null
+
+# 5. Verify what actually got applied (errors above are silenced on purpose)
+$rules = @(Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq 'RAMORS_VPN' }}).Count
+$out += "NRPTrules=$rules"
+if ($ad) {{
+    $cur = @((Get-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4).ServerAddresses) -join ','
+    $out += "AdapterDNS=$cur"
+}}
+if ($Error.Count -gt 0) {{
+    $out += ('Errors: ' + (($Error | ForEach-Object {{ $_.Exception.Message }} | Select-Object -Unique) -join '; '))
+}}
 Write-Output ($out -join ' | ')
 "#,
         dns = dns_ip.trim(),
@@ -195,7 +211,12 @@ $res = @{{
   dns_server = $dns
 }}
 
-$ad = Get-NetAdapter | Where-Object {{ ($_.InterfaceDescription -match 'Wintun|OpenConnect|TAP-Windows' -or $_.Name -match 'Wintun|OpenConnect') -and $_.Status -eq 'Up' }} | Select-Object -First 1
+$Error.Clear()
+$ad = $null
+for ($i = 0; $i -lt 20 -and -not $ad; $i++) {{
+    $ad = Get-NetAdapter | Where-Object {{ ($_.InterfaceDescription -match 'Wintun|OpenConnect|TAP-Windows' -or $_.Name -match 'Wintun|OpenConnect') -and $_.Status -eq 'Up' }} | Select-Object -First 1
+    if (-not $ad) {{ Start-Sleep -Milliseconds 750 }}
+}}
 if ($ad) {{
   $ip = (Get-NetIPAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 | Select-Object -First 1).IPAddress
   $res.adapter_ok = $true

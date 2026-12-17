@@ -153,8 +153,9 @@ function renderStatus() {
     $("#hero-title").textContent = "Защищённое соединение активно";
     $("#strip-info").textContent = `VPN IP: ${st.vpn_ip || "выдан"} · ${st.server || activeServer()}`;
     $("#ca-ip").textContent = st.vpn_ip || "—";
-    $("#ca-dns").textContent = st.dns_applied ? `${st.dns_server} (NRPT OK)` : "Применяю NRPT...";
-    $("#mc-dns-status").textContent = st.dns_applied ? "NRPT активен" : "Настройка...";
+    const dnsFailed = !st.dns_applied && !!st.last_error;
+    $("#ca-dns").textContent = st.dns_applied ? `${st.dns_server} (NRPT OK)` : (dnsFailed ? "Не применён" : "Применяю NRPT...");
+    $("#mc-dns-status").textContent = st.dns_applied ? "NRPT активен" : (dnsFailed ? "Ошибка" : "Настройка...");
     $("#mc-dns-status").className = st.dns_applied ? "mc-val ok" : "mc-val";
   } else if (isBusy) {
     orb.classList.add("is-connecting");

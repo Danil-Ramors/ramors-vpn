@@ -407,17 +407,30 @@ pub async fn start_vpn(
                     let a2 = app_task.clone();
                     let doms2 = domains_task.clone();
                     tokio::spawn(async move {
-                        // Give Wintun + vpnc-script-win.js a moment to bind the IP;
-                        // retry once if the adapter is still initialising.
+                        // Give Wintun + vpnc-script-win.js a moment to bind the IP
+                        // (the script itself also waits up to ~15 s for the adapter).
                         tokio::time::sleep(Duration::from_millis(1500)).await;
-                        let mut applied_msg = apply_windows_dns(&target_dns, &doms2).await;
-                        if let Ok(ref txt) = applied_msg {
-                            if txt.contains("NotFound") {
-                                tokio::time::sleep(Duration::from_millis(2200)).await;
-                                applied_msg = apply_windows_dns(&target_dns, &doms2).await;
+                        m2.push_log(&a2, format!("Применяю DNS/NRPT (DNS {})...", target_dns))
+                            .await;
+                        let result = tokio::time::timeout(
+                            Duration::from_secs(40),
+                            apply_windows_dns(&target_dns, &doms2),
+                        )
+                        .await
+                        .unwrap_or_else(|_| Err("PowerShell не ответил за 40 с".to_string()))
+                        .and_then(|txt| {
+                            if txt.contains("NRPTrules=0") {
+                                Err(format!("правила NRPT не создались ({})", txt))
+                            } else {
+                                Ok(txt)
                             }
+                        });
+
+                        // Ignore the result if the session ended in the meantime.
+                        if m2.session.load(Ordering::SeqCst) != sid {
+                            return;
                         }
-                        match applied_msg {
+                        match result {
                             Ok(info) => {
                                 {
                                     let mut st = m2.status.lock().await;
@@ -425,13 +438,18 @@ pub async fn start_vpn(
                                     st.dns_applied = true;
                                 }
                                 m2.push_log(&a2, format!("DNS/NRPT применён: {}", info)).await;
-                                m2.emit_status(&a2).await;
                             }
                             Err(e) => {
-                                m2.push_log(&a2, format!("Предупреждение DNS/NRPT: {}", e))
-                                    .await;
+                                let msg = format!("DNS/NRPT не применён: {}", e);
+                                {
+                                    // Shown in the red box in the UI instead of an endless "Применяю...".
+                                    let mut st = m2.status.lock().await;
+                                    st.last_error = msg.clone();
+                                }
+                                m2.push_log(&a2, msg).await;
                             }
                         }
+                        m2.emit_status(&a2).await;
                     });
                 }
             }
