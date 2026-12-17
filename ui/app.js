@@ -277,7 +277,20 @@ async function runDiagnostics() {
       const dot = el.closest(".diag-row")?.querySelector(".d-dot");
       if (dot) dot.className = `d-dot ${ok ? "ok" : "err"}`;
     }
-    showToast(r.system_dns_ok && r.desk_tcp_ok ? "DNS и доска работают!" : "Обнаружены проблемы DNS/маршрута", !(r.system_dns_ok && r.desk_tcp_ok));
+    const labels = {
+      "#dg-adapter": "адаптер туннеля",
+      "#dg-nrpt": "правила NRPT",
+      "#dg-direct": "DNS-сервер (напрямую)",
+      "#dg-system": "системный DNS",
+      "#dg-tcp": "доска (TCP 80)",
+    };
+    const failed = rows.filter(([, ok]) => !ok).map(([sel]) => labels[sel]);
+    if (r.system_dns_ok && r.desk_tcp_ok) {
+      showToast("DNS и доска работают!");
+    } else {
+      const hint = r.adapter_ok ? "" : " — VPN подключён?";
+      showToast(`Не прошло: ${failed.join(", ")}${hint}. Подробности ниже`, true);
+    }
   } catch (e) {
     showToast(String(e), true);
   } finally {

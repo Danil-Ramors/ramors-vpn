@@ -241,8 +241,15 @@ fn open_external_url(url: String) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", clean])
+        use std::process::Stdio;
+        // rundll32 opens the URL in the default browser without cmd.exe (no shell
+        // parsing of `&` etc.). Stdio must be null: a GUI process has no console
+        // handles to inherit, which caused "Неверный дескриптор (os error 6)".
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", clean])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .creation_flags(0x0800_0000)
             .spawn()
             .map_err(|e| e.to_string())?;
