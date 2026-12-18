@@ -38,6 +38,9 @@ pub async fn run_powershell(script: &str) -> Result<String, String> {
         "-Command",
         script,
     ])
+    // All three stdio handles must be explicit: a GUI process (windows_subsystem="windows")
+    // has no console, so an inherited stdin fails with "Неверный дескриптор (os error 6)".
+    .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .kill_on_drop(true)
