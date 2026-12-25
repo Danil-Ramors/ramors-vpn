@@ -365,6 +365,7 @@ pub async fn start_vpn(
             }
 
             // Assigned VPN IP.
+            let has_vpn_ip = info.vpn_ip.is_some();
             if let Some(ip) = info.vpn_ip {
                 let mut st = mgr_task.status.lock().await;
                 st.vpn_ip = ip;
@@ -397,7 +398,7 @@ pub async fn start_vpn(
                     mgr_task.emit_status(&app_task).await;
                 }
 
-                if !dns_hook_spawned && info.vpn_ip.is_some() {
+                if !dns_hook_spawned && has_vpn_ip {
                     dns_hook_spawned = true;
                     let target_dns = detected_dns
                         .clone()
