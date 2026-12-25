@@ -73,14 +73,28 @@ pub async fn apply_windows_dns(dns_ip: &str, domains: &[String]) -> Result<Strin
         .filter_map(|d| sanitize_domain(d))
         .collect();
     let domains_final = if valid_domains.is_empty() {
-        vec!["ramors.ru".to_string()]
+        vec!["ramors.ru".to_string(), "metsukidev.ru".to_string()]
     } else {
         valid_domains
     };
 
-    let ns_list = domains_final
+    let primary_suffix = domains_final[0].clone();
+
+    let mut namespaces: Vec<String> = Vec::with_capacity(domains_final.len() * 2);
+    for d in &domains_final {
+        let apex = d.clone();
+        let wildcard = format!(".{}", d);
+        if !namespaces.contains(&apex) {
+            namespaces.push(apex);
+        }
+        if !namespaces.contains(&wildcard) {
+            namespaces.push(wildcard);
+        }
+    }
+    let expected_rules = namespaces.len();
+    let ns_list = namespaces
         .iter()
-        .map(|d| format!("'.{}'", d))
+        .map(|d| format!("'{}'", d))
         .collect::<Vec<_>>()
         .join(",");
 
@@ -88,30 +102,41 @@ pub async fn apply_windows_dns(dns_ip: &str, domains: &[String]) -> Result<Strin
         r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $dns = '{dns}'
+$suffix = '{suffix}'
+$expected = {expected}
 $out = @()
 
 # 1. Remove any stale RAMORS_VPN NRPT rules
 Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq 'RAMORS_VPN' }} | Remove-DnsClientNrptRule -Force
 
-# 2. Configure Wintun / OpenConnect adapter DNS and low metric (high priority)
+# 2. Wait until Wintun / OpenConnect adapter is Up AND has a non-APIPA IPv4 address
+#    (avoids racing with vpnc-script-win.js while it assigns IP and resets DNS)
 $Error.Clear()
 $ad = $null
-for ($i = 0; $i -lt 20 -and -not $ad; $i++) {{
-    $ad = Get-NetAdapter | Where-Object {{ ($_.InterfaceDescription -match 'Wintun|OpenConnect|TAP-Windows' -or $_.Name -match 'Wintun|OpenConnect') -and $_.Status -eq 'Up' }} | Select-Object -First 1
+for ($i = 0; $i -lt 24 -and -not $ad; $i++) {{
+    $cand = Get-NetAdapter | Where-Object {{ ($_.InterfaceDescription -match 'Wintun|OpenConnect|TAP-Windows' -or $_.Name -match 'Wintun|OpenConnect') -and $_.Status -eq 'Up' }} | Select-Object -First 1
+    if ($cand) {{
+        $ip4 = Get-NetIPAddress -InterfaceIndex $cand.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object {{ $_.IPAddress -and $_.IPAddress -notlike '169.254.*' }} |
+            Select-Object -First 1
+        if ($ip4) {{
+            $ad = $cand
+        }}
+    }}
     if (-not $ad) {{ Start-Sleep -Milliseconds 750 }}
 }}
 if ($ad) {{
+    Set-NetIPInterface -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -AutomaticMetric Disabled -InterfaceMetric 5
     Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses @($dns)
-    Set-NetIPInterface -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -InterfaceMetric 5
-    Set-DnsClient -InterfaceIndex $ad.ifIndex -ConnectionSpecificSuffix 'ramors.ru' -RegisterThisConnectionsAddress $false
-    $out += "Adapter=$($ad.Name) [idx=$($ad.ifIndex)] DNS=$dns Metric=5"
+    Set-DnsClient -InterfaceIndex $ad.ifIndex -ConnectionSpecificSuffix $suffix -RegisterThisConnectionsAddress $false
+    $out += "Adapter=$($ad.Name) [idx=$($ad.ifIndex)] DNS=$dns Metric=5 Suffix=$suffix"
 }} else {{
     $out += "Adapter=NotFound(NRPT-only)"
 }}
 
-# 3. Add Windows NRPT rules so *.ramors.ru ALWAYS resolves through VPN DNS
+# 3. Add Windows NRPT rules for apex and wildcard namespaces so VPN DNS always wins over SMHNR
 foreach ($ns in @({ns_list})) {{
-    Add-DnsClientNrptRule -Namespace $ns -NameServers $dns -Comment 'RAMORS_VPN' | Out-Null
+    Add-DnsClientNrptRule -Namespace $ns -NameServers @($dns) -Comment 'RAMORS_VPN' | Out-Null
     $out += "NRPT=$ns->$dns"
 }}
 
@@ -119,11 +144,16 @@ foreach ($ns in @({ns_list})) {{
 Clear-DnsClientCache
 ipconfig /flushdns | Out-Null
 
-# 5. Verify what actually got applied (errors above are silenced on purpose)
+# 5. Verify what actually got applied (and retry adapter DNS once if vpnc-script raced)
 $rules = @(Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq 'RAMORS_VPN' }}).Count
-$out += "NRPTrules=$rules"
+$out += "NRPTrules=$rules/$expected"
 if ($ad) {{
     $cur = @((Get-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4).ServerAddresses) -join ','
+    if ($cur -notlike "*$dns*") {{
+        Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses @($dns)
+        Clear-DnsClientCache
+        $cur = @((Get-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4).ServerAddresses) -join ','
+    }}
     $out += "AdapterDNS=$cur"
 }}
 if ($Error.Count -gt 0) {{
@@ -132,6 +162,8 @@ if ($Error.Count -gt 0) {{
 Write-Output ($out -join ' | ')
 "#,
         dns = dns_ip.trim(),
+        suffix = primary_suffix,
+        expected = expected_rules,
         ns_list = ns_list
     );
 
@@ -251,12 +283,18 @@ if ($sIp) {{
 
 $targetIp = if ($sIp) {{ $sIp }} elseif ($dIp) {{ $dIp }} else {{ $null }}
 if ($targetIp) {{
-  $tcp = Test-NetConnection -ComputerName $targetIp -Port 80 -WarningAction SilentlyContinue
+  $tcp = Test-NetConnection -ComputerName $targetIp -Port 443 -WarningAction SilentlyContinue
   if ($tcp.TcpTestSucceeded) {{
     $res.desk_tcp_ok = $true
-    $res.desk_tcp_info = "Порт 80 на $targetIp доступен"
+    $res.desk_tcp_info = "Порт 443 (HTTPS) на $targetIp доступен"
   }} else {{
-    $res.desk_tcp_info = "Порт 80 на $targetIp не отвечает"
+    $tcp80 = Test-NetConnection -ComputerName $targetIp -Port 80 -WarningAction SilentlyContinue
+    if ($tcp80.TcpTestSucceeded) {{
+      $res.desk_tcp_ok = $true
+      $res.desk_tcp_info = "Порт 80 на $targetIp доступен (443 закрыт)"
+    }} else {{
+      $res.desk_tcp_info = "Порты 443 и 80 на $targetIp не отвечают"
+    }}
   }}
 }}
 

@@ -14,10 +14,10 @@ const appState = {
   version: "1.1.0",
   config: {
     server: "ramors-vpn.duckdns.org:8443",
-    desk_url: "http://desk.ramors.ru",
+    desk_url: "https://desk.ramors.ru",
     admin_panel_url: "https://vpn.ramors.ru",
     dns_server: "192.168.31.55",
-    dns_domains: ["ramors.ru"],
+    dns_domains: ["ramors.ru", "metsukidev.ru"],
     notice: "",
   },
   configSource: "Встроенный",
@@ -188,7 +188,7 @@ function renderStatus() {
   $("#mc-server").textContent = st.server || activeServer();
   $("#mc-proto").textContent = st.tunnel || "OpenConnect";
   $("#mc-dns-ip").textContent = st.dns_server || activeDns();
-  $("#mc-dns-zone").textContent = (appState.config.dns_domains || ["ramors.ru"]).map((d) => `*.${d}`).join(", ");
+  $("#mc-dns-zone").textContent = (appState.config.dns_domains || ["ramors.ru", "metsukidev.ru"]).map((d) => `*.${d}`).join(", ");
 
   if (st.last_error) {
     errBox.textContent = st.last_error;

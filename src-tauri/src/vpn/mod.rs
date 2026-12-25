@@ -98,7 +98,7 @@ impl VpnManager {
             status: Mutex::new(VpnStatus::default()),
             logs: Mutex::new(VecDeque::with_capacity(400)),
             child: Mutex::new(None),
-            dns_domains: Mutex::new(vec!["ramors.ru".to_string()]),
+            dns_domains: Mutex::new(vec!["ramors.ru".to_string(), "metsukidev.ru".to_string()]),
             op_lock: Mutex::new(()),
             session: AtomicU64::new(0),
             last_server: Mutex::new(None),
@@ -397,7 +397,7 @@ pub async fn start_vpn(
                     mgr_task.emit_status(&app_task).await;
                 }
 
-                if !dns_hook_spawned {
+                if !dns_hook_spawned && info.vpn_ip.is_some() {
                     dns_hook_spawned = true;
                     let target_dns = detected_dns
                         .clone()
@@ -407,24 +407,52 @@ pub async fn start_vpn(
                     let a2 = app_task.clone();
                     let doms2 = domains_task.clone();
                     tokio::spawn(async move {
-                        // Give Wintun + vpnc-script-win.js a moment to bind the IP
-                        // (the script itself also waits up to ~15 s for the adapter).
-                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        // Give Wintun + vpnc-script-win.js time to finish binding IP/routes/DNS
+                        // (the PowerShell script also waits for a non-APIPA IPv4 address).
+                        tokio::time::sleep(Duration::from_millis(2500)).await;
                         m2.push_log(&a2, format!("Применяю DNS/NRPT (DNS {})...", target_dns))
                             .await;
-                        let result = tokio::time::timeout(
+                        let mut result = tokio::time::timeout(
                             Duration::from_secs(40),
                             apply_windows_dns(&target_dns, &doms2),
                         )
                         .await
                         .unwrap_or_else(|_| Err("PowerShell не ответил за 40 с".to_string()))
                         .and_then(|txt| {
-                            if txt.contains("NRPTrules=0") {
+                            if txt.contains("NRPTrules=0/") || txt.contains("NRPTrules=0 ") {
                                 Err(format!("правила NRPT не создались ({})", txt))
                             } else {
                                 Ok(txt)
                             }
                         });
+
+                        // Retry once if vpnc-script raced or the adapter was not ready yet.
+                        let needs_retry = match &result {
+                            Ok(txt) => {
+                                txt.contains("Adapter=NotFound")
+                                    || !txt.contains(&format!("AdapterDNS={}", target_dns))
+                            }
+                            Err(_) => true,
+                        };
+                        if needs_retry && m2.session.load(Ordering::SeqCst) == sid {
+                            m2.push_log(&a2, "Повторное применение DNS/NRPT...").await;
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            if m2.session.load(Ordering::SeqCst) == sid {
+                                result = tokio::time::timeout(
+                                    Duration::from_secs(40),
+                                    apply_windows_dns(&target_dns, &doms2),
+                                )
+                                .await
+                                .unwrap_or_else(|_| Err("PowerShell не ответил за 40 с".to_string()))
+                                .and_then(|txt| {
+                                    if txt.contains("NRPTrules=0/") || txt.contains("NRPTrules=0 ") {
+                                        Err(format!("правила NRPT не создались ({})", txt))
+                                    } else {
+                                        Ok(txt)
+                                    }
+                                });
+                            }
+                        }
 
                         // Ignore the result if the session ended in the meantime.
                         if m2.session.load(Ordering::SeqCst) != sid {

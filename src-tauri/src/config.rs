@@ -27,7 +27,7 @@ fn default_server() -> String {
 }
 
 fn default_desk_url() -> String {
-    "http://desk.ramors.ru".to_string()
+    "https://desk.ramors.ru".to_string()
 }
 
 fn default_admin_panel_url() -> String {
@@ -39,7 +39,7 @@ fn default_dns_server() -> String {
 }
 
 fn default_dns_domains() -> Vec<String> {
-    vec!["ramors.ru".to_string()]
+    vec!["ramors.ru".to_string(), "metsukidev.ru".to_string()]
 }
 
 impl Default for RemoteConfig {
