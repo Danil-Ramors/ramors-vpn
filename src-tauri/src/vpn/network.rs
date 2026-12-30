@@ -109,10 +109,11 @@ $out = @()
 # 1. Remove any stale RAMORS_VPN NRPT rules
 Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq 'RAMORS_VPN' }} | Remove-DnsClientNrptRule -Force
 
-# 2. Wait until Wintun / OpenConnect adapter is Up AND has a non-APIPA IPv4 address
+# 2. Wait until Wintun / OpenConnect / TAP-Windows adapter is Up AND has a non-APIPA IPv4 address
 #    (avoids racing with vpnc-script-win.js while it assigns IP and resets DNS)
 $Error.Clear()
 $ad = $null
+$vpnIp = $null
 for ($i = 0; $i -lt 24 -and -not $ad; $i++) {{
     $cand = Get-NetAdapter | Where-Object {{ ($_.InterfaceDescription -match 'Wintun|OpenConnect|TAP-Windows' -or $_.Name -match 'Wintun|OpenConnect') -and $_.Status -eq 'Up' }} | Select-Object -First 1
     if ($cand) {{
@@ -121,6 +122,7 @@ for ($i = 0; $i -lt 24 -and -not $ad; $i++) {{
             Select-Object -First 1
         if ($ip4) {{
             $ad = $cand
+            $vpnIp = $ip4.IPAddress
         }}
     }}
     if (-not $ad) {{ Start-Sleep -Milliseconds 750 }}
@@ -129,7 +131,36 @@ if ($ad) {{
     Set-NetIPInterface -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -AutomaticMetric Disabled -InterfaceMetric 5
     Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses @($dns)
     Set-DnsClient -InterfaceIndex $ad.ifIndex -ConnectionSpecificSuffix $suffix -RegisterThisConnectionsAddress $false
-    $out += "Adapter=$($ad.Name) [idx=$($ad.ifIndex)] DNS=$dns Metric=5 Suffix=$suffix"
+
+    # 2b. Repair TAP-Windows/OpenConnect routes whose NextHop equals the adapter's own IP
+    #     (Windows skips such routes during GetBestRoute2 and sends traffic out physical Ethernet).
+    $fixedRoutes = @()
+    $badRoutes = @(Get-NetRoute -PolicyStore ActiveStore -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object {{
+            $_.Protocol -ne 'Local' -and
+            $vpnIp -and $_.NextHop -eq $vpnIp -and
+            $_.DestinationPrefix -ne "$vpnIp/32" -and
+            $_.DestinationPrefix -notmatch '^(169\.254\.|224\.|239\.|255\.)'
+        }})
+    foreach ($br in $badRoutes) {{
+        $pfx = $br.DestinationPrefix
+        Remove-NetRoute -PolicyStore ActiveStore -InterfaceIndex $ad.ifIndex -DestinationPrefix $pfx -Confirm:$false -ErrorAction SilentlyContinue
+        New-NetRoute -PolicyStore ActiveStore -InterfaceIndex $ad.ifIndex -DestinationPrefix $pfx -NextHop '0.0.0.0' -RouteMetric 1 -ErrorAction SilentlyContinue | Out-Null
+        $fixedRoutes += $pfx
+    }}
+    $dnsRoute = Find-NetRoute -RemoteIPAddress $dns -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $dnsRoute -or $dnsRoute.InterfaceIndex -ne $ad.ifIndex) {{
+        Remove-NetRoute -PolicyStore ActiveStore -InterfaceIndex $ad.ifIndex -DestinationPrefix "$dns/32" -Confirm:$false -ErrorAction SilentlyContinue
+        New-NetRoute -PolicyStore ActiveStore -InterfaceIndex $ad.ifIndex -DestinationPrefix "$dns/32" -NextHop '0.0.0.0' -RouteMetric 1 -ErrorAction SilentlyContinue | Out-Null
+        $fixedRoutes += "$dns/32(forced)"
+    }}
+    $dnsRouteAfter = Find-NetRoute -RemoteIPAddress $dns -ErrorAction SilentlyContinue | Select-Object -First 1
+    $dnsRouteOk = [bool]($dnsRouteAfter -and $dnsRouteAfter.InterfaceIndex -eq $ad.ifIndex)
+    $out += "Adapter=$($ad.Name) [idx=$($ad.ifIndex)] IP=$vpnIp DNS=$dns Metric=5 Suffix=$suffix"
+    if ($fixedRoutes.Count -gt 0) {{
+        $out += "FixedRoutes=$($fixedRoutes -join ',')"
+    }}
+    $out += "DnsRouteOk=$dnsRouteOk(if=$($dnsRouteAfter.InterfaceIndex)/$($dnsRouteAfter.InterfaceAlias))"
 }} else {{
     $out += "Adapter=NotFound(NRPT-only)"
 }}
@@ -179,19 +210,29 @@ $ErrorActionPreference = 'SilentlyContinue'
 # 1. NRPT rules + DNS cache
 Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'RAMORS_VPN' } | Remove-DnsClientNrptRule -Force
 
-# 2. Routes / addresses left on the OpenConnect (Wintun) adapter.
-#    Only touches adapters named OpenConnect*, or Wintun adapters that are not Up,
-#    so other tunnels (Tailscale, WireGuard...) that are running stay untouched.
+# 2. Routes / addresses left on the OpenConnect / Wintun / TAP-Windows adapter.
+#    Only touches adapters named OpenConnect*, or Wintun/TAP-Windows adapters that are not Up,
+#    so other active tunnels (Tailscale, WireGuard, OpenVPN...) stay untouched.
 $stale = @(Get-NetAdapter -IncludeHidden | Where-Object {
     $_.Name -match 'OpenConnect' -or
     ($_.InterfaceDescription -match 'Wintun' -and $_.Status -ne 'Up')
 })
 foreach ($a in $stale) {
-    Get-NetRoute -InterfaceIndex $a.ifIndex -AddressFamily IPv4 |
+    Get-NetRoute -PolicyStore ActiveStore -InterfaceIndex $a.ifIndex -AddressFamily IPv4 |
         Where-Object { $_.DestinationPrefix -notmatch '^(224\.|255\.255\.255\.255)' } |
         Remove-NetRoute -Confirm:$false
     Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 |
         Remove-NetIPAddress -Confirm:$false
+}
+# Clean up any leftover RAMORS routes (including manual PersistentStore workarounds) on disconnected TAP/Wintun adapters.
+$staleTap = @(Get-NetAdapter -IncludeHidden | Where-Object {
+    ($_.InterfaceDescription -match 'TAP-Windows|Wintun' -or $_.Name -match 'OpenConnect') -and $_.Status -ne 'Up'
+})
+foreach ($a in $staleTap) {
+    foreach ($ramorsPfx in @('192.168.31.55/32', '192.168.31.50/32')) {
+        Remove-NetRoute -PolicyStore PersistentStore -InterfaceIndex $a.ifIndex -DestinationPrefix $ramorsPfx -Confirm:$false
+        Remove-NetRoute -PolicyStore ActiveStore -InterfaceIndex $a.ifIndex -DestinationPrefix $ramorsPfx -Confirm:$false
+    }
 }
 
 # 3. Host route to the VPN server that vpnc-script adds via the physical gateway.
@@ -267,11 +308,13 @@ if ($rules.Count -gt 0) {{
 
 $direct = Resolve-DnsName -Name $hostName -Server $dns -Type A -DnsOnly -QuickTimeout
 $dIp = ($direct | Where-Object {{ $_.QueryType -eq 'A' }} | Select-Object -First 1).IPAddress
+$dnsRoute = Find-NetRoute -RemoteIPAddress $dns | Select-Object -First 1
+$dnsVia = if ($dnsRoute) {{ "$($dnsRoute.InterfaceAlias) ($($dnsRoute.IPAddress))" }} else {{ 'нет маршрута' }}
 if ($dIp) {{
   $res.direct_dns_ok = $true
-  $res.direct_dns_info = "$hostName -> $dIp (через $dns)"
+  $res.direct_dns_info = "$hostName -> $dIp (через $dns, $dnsVia)"
 }} else {{
-  $res.direct_dns_info = "Сервер $dns не ответил по UDP/53 (проверьте dnsmasq и маршруты группы)"
+  $res.direct_dns_info = "Сервер $dns не ответил по UDP/53 (маршрут: $dnsVia)"
 }}
 
 $sys = Resolve-DnsName -Name $hostName -Type A -QuickTimeout

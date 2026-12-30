@@ -432,6 +432,7 @@ pub async fn start_vpn(
                             Ok(txt) => {
                                 txt.contains("Adapter=NotFound")
                                     || !txt.contains(&format!("AdapterDNS={}", target_dns))
+                                    || txt.contains("DnsRouteOk=False")
                             }
                             Err(_) => true,
                         };
