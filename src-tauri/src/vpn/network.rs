@@ -1,7 +1,7 @@
 //! Windows networking glue: PowerShell runner, DNS/NRPT, stale-state cleanup, diagnostics.
 //! No Tauri dependency on purpose, so it can be type-checked on its own.
 
-use super::parse::{is_valid_ip, sanitize_domain};
+use super::parse::{is_valid_ip, sanitize_domain, sanitize_iface_name};
 use serde::Serialize;
 use std::time::Duration;
 
@@ -61,12 +61,25 @@ pub async fn run_powershell(_script: &str) -> Result<String, String> {
     Ok(String::new())
 }
 
-/// Applies Windows NRPT rules for *.ramors.ru + Wintun DNS/Metric priority + DNS flush.
-/// Fixes DNS_PROBE_POSSIBLE caused by Windows SMHNR, high Wintun metric, or Russian locale netsh issues.
-pub async fn apply_windows_dns(dns_ip: &str, domains: &[String]) -> Result<String, String> {
+/// Applies Windows NRPT rules for *.ramors.ru + dedicated RAMORS-VPN DNS/Metric priority + DNS flush.
+/// Matches strictly by our adapter name or assigned VPN IP so parallel VPN adapters (WireGuard,
+/// AmneziaWG, Tailscale, OpenVPN, v2ray/sing-box, WARP, etc.) are never modified.
+pub async fn apply_windows_dns(
+    dns_ip: &str,
+    domains: &[String],
+    vpn_ip: Option<&str>,
+    adapter_name: Option<&str>,
+) -> Result<String, String> {
     if !is_valid_ip(dns_ip) {
         return Err(format!("Некорректный IP DNS-сервера: {}", dns_ip));
     }
+    let clean_vpn_ip = vpn_ip
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_valid_ip(s))
+        .unwrap_or("");
+    let clean_iface = adapter_name
+        .and_then(sanitize_iface_name)
+        .unwrap_or_else(|| "RAMORS-VPN".to_string());
 
     let valid_domains: Vec<String> = domains
         .iter()
@@ -104,25 +117,39 @@ $ErrorActionPreference = 'SilentlyContinue'
 $dns = '{dns}'
 $suffix = '{suffix}'
 $expected = {expected}
+$targetIface = '{iface}'
+$targetIp = '{vpn_ip}'
 $out = @()
 
 # 1. Remove any stale RAMORS_VPN NRPT rules
 Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq 'RAMORS_VPN' }} | Remove-DnsClientNrptRule -Force
 
-# 2. Wait until Wintun / OpenConnect / TAP-Windows adapter is Up AND has a non-APIPA IPv4 address
-#    (avoids racing with vpnc-script-win.js while it assigns IP and resets DNS)
+# 2. Wait until OUR dedicated RAMORS-VPN adapter (or the Up adapter holding our exact assigned IPv4)
+#    is ready. Never grabs another VPN's Wintun/TAP adapter when running in parallel.
 $Error.Clear()
 $ad = $null
 $vpnIp = $null
 for ($i = 0; $i -lt 24 -and -not $ad; $i++) {{
-    $cand = Get-NetAdapter | Where-Object {{ ($_.InterfaceDescription -match 'Wintun|OpenConnect|TAP-Windows' -or $_.Name -match 'Wintun|OpenConnect') -and $_.Status -eq 'Up' }} | Select-Object -First 1
-    if ($cand) {{
-        $ip4 = Get-NetIPAddress -InterfaceIndex $cand.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-            Where-Object {{ $_.IPAddress -and $_.IPAddress -notlike '169.254.*' }} |
-            Select-Object -First 1
-        if ($ip4) {{
-            $ad = $cand
-            $vpnIp = $ip4.IPAddress
+    if ($targetIface) {{
+        $cand = Get-NetAdapter | Where-Object {{ ($_.Name -eq $targetIface -or $_.Name -like "$targetIface*") -and $_.Status -eq 'Up' }} | Select-Object -First 1
+        if ($cand) {{
+            $ip4 = Get-NetIPAddress -InterfaceIndex $cand.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                Where-Object {{ $_.IPAddress -and $_.IPAddress -notlike '169.254.*' -and (-not $targetIp -or $_.IPAddress -eq $targetIp) }} |
+                Select-Object -First 1
+            if ($ip4) {{
+                $ad = $cand
+                $vpnIp = $ip4.IPAddress
+            }}
+        }}
+    }}
+    if (-not $ad -and $targetIp) {{
+        $ipMatch = Get-NetIPAddress -AddressFamily IPv4 -IPAddress $targetIp -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($ipMatch) {{
+            $cand2 = Get-NetAdapter -InterfaceIndex $ipMatch.InterfaceIndex -ErrorAction SilentlyContinue
+            if ($cand2 -and $cand2.Status -eq 'Up') {{
+                $ad = $cand2
+                $vpnIp = $ipMatch.IPAddress
+            }}
         }}
     }}
     if (-not $ad) {{ Start-Sleep -Milliseconds 750 }}
@@ -195,6 +222,8 @@ Write-Output ($out -join ' | ')
         dns = dns_ip.trim(),
         suffix = primary_suffix,
         expected = expected_rules,
+        iface = clean_iface,
+        vpn_ip = clean_vpn_ip,
         ns_list = ns_list
     );
 
@@ -207,15 +236,21 @@ Write-Output ($out -join ' | ')
 const CLEANUP_SCRIPT: &str = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 
+# 0. Terminate only orphaned openconnect.exe processes belonging to RAMORS VPN
+#    (never touches third-party OpenConnect / WireGuard / Amnezia / Tailscale / OpenVPN clients).
+Get-CimInstance Win32_Process -Filter "Name='openconnect.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.ExecutablePath -like '*\RAMORS VPN\*' -or $_.CommandLine -like '*RAMORS-VPN*' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
 # 1. NRPT rules + DNS cache
 Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'RAMORS_VPN' } | Remove-DnsClientNrptRule -Force
 
-# 2. Routes / addresses left on the OpenConnect / Wintun / TAP-Windows adapter.
-#    Only touches adapters named OpenConnect*, or Wintun/TAP-Windows adapters that are not Up,
-#    so other active tunnels (Tailscale, WireGuard, OpenVPN...) stay untouched.
+# 2. Routes / addresses left ONLY on RAMORS VPN's own adapter(s).
+#    Never touches adapters owned by other VPNs (WireGuard, AmneziaWG, Tailscale, OpenVPN, WARP, sing-box...).
 $stale = @(Get-NetAdapter -IncludeHidden | Where-Object {
-    $_.Name -match 'OpenConnect' -or
-    ($_.InterfaceDescription -match 'Wintun' -and $_.Status -ne 'Up')
+    $_.Name -like 'RAMORS-VPN*' -or
+    $_.Name -like 'ramors-vpn*' -or
+    ($_.Name -match '^OpenConnect' -and $_.InterfaceDescription -match 'Wintun|TAP-Windows' -and $_.Status -ne 'Up')
 })
 foreach ($a in $stale) {
     Get-NetRoute -PolicyStore ActiveStore -InterfaceIndex $a.ifIndex -AddressFamily IPv4 |
@@ -224,9 +259,9 @@ foreach ($a in $stale) {
     Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 |
         Remove-NetIPAddress -Confirm:$false
 }
-# Clean up any leftover RAMORS routes (including manual PersistentStore workarounds) on disconnected TAP/Wintun adapters.
+# Clean up leftover RAMORS /32 routes on disconnected RAMORS / TAP adapters only.
 $staleTap = @(Get-NetAdapter -IncludeHidden | Where-Object {
-    ($_.InterfaceDescription -match 'TAP-Windows|Wintun' -or $_.Name -match 'OpenConnect') -and $_.Status -ne 'Up'
+    ($_.Name -like 'RAMORS-VPN*' -or $_.Name -like 'ramors-vpn*' -or ($_.InterfaceDescription -match 'TAP-Windows' -or $_.Name -match '^OpenConnect')) -and $_.Status -ne 'Up'
 })
 foreach ($a in $staleTap) {
     foreach ($ramorsPfx in @('192.168.31.55/32', '192.168.31.50/32')) {
@@ -265,21 +300,35 @@ pub async fn cleanup_network(server_host: Option<&str>) {
     let _ = tokio::time::timeout(Duration::from_secs(25), run_powershell(&script)).await;
 }
 
-pub async fn run_dns_diagnostics(dns_ip: &str, test_host: &str) -> DnsDiagResult {
+pub async fn run_dns_diagnostics(
+    dns_ip: &str,
+    test_host: &str,
+    vpn_ip: Option<&str>,
+    adapter_name: Option<&str>,
+) -> DnsDiagResult {
     let clean_dns = if is_valid_ip(dns_ip) {
         dns_ip.trim().to_string()
     } else {
         "192.168.31.55".to_string()
     };
     let clean_host = sanitize_domain(test_host).unwrap_or_else(|| "desk.ramors.ru".to_string());
+    let clean_vpn_ip = vpn_ip
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_valid_ip(s))
+        .unwrap_or("");
+    let clean_iface = adapter_name
+        .and_then(sanitize_iface_name)
+        .unwrap_or_else(|| "RAMORS-VPN".to_string());
 
     let ps = format!(
         r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $dns = '{dns}'
 $hostName = '{host}'
+$targetIface = '{iface}'
+$targetIp = '{vpn_ip}'
 $res = @{{
-  adapter_ok = $false; adapter_info = 'Wintun адаптер не найден'
+  adapter_ok = $false; adapter_info = 'Адаптер RAMORS-VPN не найден'
   nrpt_ok = $false; nrpt_info = 'Правила NRPT не активны'
   direct_dns_ok = $false; direct_dns_info = 'Нет ответа от DNS сервера'
   system_dns_ok = $false; system_dns_info = 'Системный резолвер не нашёл домен'
@@ -290,7 +339,24 @@ $res = @{{
 $Error.Clear()
 $ad = $null
 for ($i = 0; $i -lt 20 -and -not $ad; $i++) {{
-    $ad = Get-NetAdapter | Where-Object {{ ($_.InterfaceDescription -match 'Wintun|OpenConnect|TAP-Windows' -or $_.Name -match 'Wintun|OpenConnect') -and $_.Status -eq 'Up' }} | Select-Object -First 1
+    if ($targetIface) {{
+        $cand = Get-NetAdapter | Where-Object {{ ($_.Name -eq $targetIface -or $_.Name -like "$targetIface*") -and $_.Status -eq 'Up' }} | Select-Object -First 1
+        if ($cand) {{
+            if (-not $targetIp) {{
+                $ad = $cand
+            }} else {{
+                $m = Get-NetIPAddress -InterfaceIndex $cand.ifIndex -AddressFamily IPv4 -IPAddress $targetIp -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($m) {{ $ad = $cand }}
+            }}
+        }}
+    }}
+    if (-not $ad -and $targetIp) {{
+        $ipMatch = Get-NetIPAddress -AddressFamily IPv4 -IPAddress $targetIp -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($ipMatch) {{
+            $cand2 = Get-NetAdapter -InterfaceIndex $ipMatch.InterfaceIndex -ErrorAction SilentlyContinue
+            if ($cand2 -and $cand2.Status -eq 'Up') {{ $ad = $cand2 }}
+        }}
+    }}
     if (-not $ad) {{ Start-Sleep -Milliseconds 750 }}
 }}
 if ($ad) {{
@@ -344,7 +410,9 @@ if ($targetIp) {{
 $res | ConvertTo-Json -Compress
 "#,
         dns = clean_dns,
-        host = clean_host
+        host = clean_host,
+        iface = clean_iface,
+        vpn_ip = clean_vpn_ip
     );
 
     match run_powershell(&ps).await {

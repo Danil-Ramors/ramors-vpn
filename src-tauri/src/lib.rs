@@ -193,7 +193,19 @@ async fn reapply_dns(
         .map(ToString::to_string)
         .unwrap_or_else(|| cfg.dns_server.clone());
 
-    let msg = apply_windows_dns(&dns_ip, &cfg.dns_domains).await?;
+    let msg = {
+        let st = state.vpn.status.lock().await;
+        let vpn_ip = (!st.vpn_ip.is_empty()).then(|| st.vpn_ip.clone());
+        let adapter = state.vpn.active_adapter.lock().await.clone();
+        drop(st);
+        apply_windows_dns(
+            &dns_ip,
+            &cfg.dns_domains,
+            vpn_ip.as_deref(),
+            Some(adapter.as_str()),
+        )
+        .await?
+    };
     {
         let mut st = state.vpn.status.lock().await;
         st.dns_server = dns_ip;
@@ -221,7 +233,12 @@ async fn diagnose_dns(
         .map(ToString::to_string)
         .unwrap_or_else(|| cfg.dns_server.clone());
     let test_host = host.unwrap_or_else(|| "desk.ramors.ru".to_string());
-    Ok(run_dns_diagnostics(&dns_ip, &test_host).await)
+    let vpn_ip = {
+        let st = state.vpn.status.lock().await;
+        (!st.vpn_ip.is_empty()).then(|| st.vpn_ip.clone())
+    };
+    let adapter = state.vpn.active_adapter.lock().await.clone();
+    Ok(run_dns_diagnostics(&dns_ip, &test_host, vpn_ip.as_deref(), Some(adapter.as_str())).await)
 }
 
 /// "Fix network" button: removes stale routes / tunnel IP / NRPT rules left by a

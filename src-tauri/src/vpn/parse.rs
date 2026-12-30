@@ -75,6 +75,25 @@ pub struct LineInfo {
     pub connected: bool,
     /// Authentication or certificate failure.
     pub auth_error: bool,
+    /// Wintun/TUN adapter initialization collision (e.g. ERROR_ALREADY_INITIALIZED / 0x000004DF).
+    pub tun_rings_error: bool,
+}
+
+/// Keeps only ASCII alphanumerics, `-`, and `_` so an adapter name can safely be passed
+/// to OpenConnect and embedded into PowerShell scripts.
+pub fn sanitize_iface_name(name: &str) -> Option<String> {
+    let clean = name.trim();
+    if clean.is_empty() || clean.len() > 48 {
+        return None;
+    }
+    if clean
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        Some(clean.to_string())
+    } else {
+        None
+    }
 }
 
 pub fn parse_line(line: &str) -> LineInfo {
@@ -95,6 +114,9 @@ pub fn parse_line(line: &str) -> LineInfo {
         || lower.contains("authentication failed")
         || lower.contains("failed to obtain webvpn cookie")
         || lower.contains("certificate validation failed");
+    info.tun_rings_error = lower.contains("failed to register rings")
+        || lower.contains("0x000004df")
+        || lower.contains("set up tun device failed");
     info
 }
 
@@ -156,5 +178,11 @@ mod tests {
             Some("192.168.31.55")
         );
         assert_eq!(parse_line("SSL negotiation with host"), LineInfo::default());
+        assert!(
+            parse_line("2: Failed to register rings: ??? (Code 0x000004DF)").tun_rings_error
+        );
+        assert!(parse_line("Send BYE packet: Set up tun device failed").tun_rings_error);
+        assert_eq!(sanitize_iface_name("RAMORS-VPN-2"), Some("RAMORS-VPN-2".into()));
+        assert_eq!(sanitize_iface_name("bad'; calc"), None);
     }
 }
